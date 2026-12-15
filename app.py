@@ -24,6 +24,8 @@ import logging
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -46,7 +48,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -203,11 +205,22 @@ def take_pending_command() -> dict[str, Any] | None:
 
 
 def track_format(track: Track) -> str:
-    mime = (track.mime_type or "").lower()
-    url = track.url.lower()
-    if "aac" in mime or url.endswith((".aac", ".m4a")) or ".aac" in url:
-        return "aac"
-    return "mp3"
+    # v0.5.0: o servico transcodifica tudo para Ogg-Opus mono 24 kHz e a
+    # placa toca pelo NotifyPlayer oficial (mesmo caminho da voz/notificacao).
+    # O decoder MP3 proprio (v3/v4) baixava a musica mas nao saia som.
+    return "opus"
+
+
+def ffmpeg_exe() -> str | None:
+    """ffmpeg do sistema ou o binario embutido do imageio-ffmpeg (Render)."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def score_track(track: Track, query: str, title: str = "", artist: str = "") -> float:
@@ -985,10 +998,12 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _proxy_play(self, play_id: str) -> None:
-        """Proxy de áudio para a placa: só IDs registrados por uma tool.
+        """Entrega Ogg-Opus mono 24 kHz transcodificado em streaming.
 
-        Evita URL assinada/longas no firmware, normaliza HTTPS e content-type.
-        Rádio ao vivo é stream infinito: copia até a placa desconectar.
+        Formato do NotifyPlayer oficial do firmware (mesmo caminho da
+        voz/notificacao). So IDs registrados por uma tool. O ffmpeg le a
+        origem (MP3/AAC/radio) e escreve Ogg-Opus no stdout; o ritmo e o
+        do playback da placa (backpressure do TCP/fila de decode).
         """
         track = play_track(play_id)
         if not track:
@@ -997,39 +1012,62 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"play id expirado; peca a musica de novo")
             return
-        # Marco do teste: se esta linha aparece, o modelo chamou
-        # self.music.play_url e o firmware chegou ao HTTP. Se só houver
-        # tools/call play_music sem esta linha, o modelo não chamou a placa.
-        log.info("PLACA PEDIU AUDIO /play/%s titulo=%s fonte=%s",
+        log.info("PLACA PEDIU AUDIO /play/%s titulo=%s fonte=%s (transcodificando opus)",
                  play_id, track.label, track.source)
-        req = urllib.request.Request(track.url, headers={"User-Agent": USER_AGENT,
-                                                           "Accept": "audio/*"})
-        try:
-            resp = urllib.request.urlopen(req, timeout=15)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("PLACA PEDIU AUDIO /play/%s mas a origem falhou: %s",
-                        play_id, exc)
+        exe = ffmpeg_exe()
+        if not exe:
+            log.error("ffmpeg nao encontrado; instale imageio-ffmpeg")
             self.send_response(502)
             self.end_headers()
             return
-        with resp:
-            self.send_response(200)
-            self.send_header("Content-Type", track.mime_type or "audio/mpeg")
-            self.send_header("Cache-Control", "no-store")
+        cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        if track.url.startswith(("http://", "https://")):
+            cmd += ["-user_agent", USER_AGENT]
+        cmd += ["-i", track.url,
+               "-vn", "-ac", "1", "-ar", "24000",
+               "-c:a", "libopus", "-b:a", "40k", "-frame_duration", "60",
+               "-application", "audio", "-f", "ogg", "pipe:1"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("PLACA PEDIU AUDIO /play/%s mas ffmpeg falhou: %s", play_id, exc)
+            self.send_response(502)
             self.end_headers()
-            sent = 0
-            try:
-                while True:
-                    chunk = resp.read(16384)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    sent += len(chunk)
-                log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=origem",
-                         play_id, sent)
-            except (BrokenPipeError, ConnectionResetError):
-                log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=desconectou",
-                         play_id, sent)
+            return
+        assert proc.stdout is not None
+        # Espera o primeiro bloco antes de responder 200: se a origem
+        # falhar, ainda da para devolver 502 em vez de stream vazio.
+        first = proc.stdout.read(8192)
+        if not first:
+            err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")[-300:]
+            proc.wait(timeout=5)
+            log.warning("PLACA PEDIU AUDIO /play/%s mas a origem falhou: %s", play_id, err.strip())
+            self.send_response(502)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/ogg")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        sent = 0
+        try:
+            self.wfile.write(first)
+            sent += len(first)
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                sent += len(chunk)
+            proc.wait(timeout=10)
+            log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=origem (opus)", play_id, sent)
+        except (BrokenPipeError, ConnectionResetError):
+            log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=desconectou (opus)", play_id, sent)
+            proc.kill()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
     def log_message(self, *args):  # silencia access log
         pass
