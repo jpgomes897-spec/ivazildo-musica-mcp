@@ -7,7 +7,7 @@ Um único processo:
 - mantém uma página HTTP simples em PORT para o Render reconhecer o web service.
 
 Sem extração de YouTube/Spotify. Fontes de música:
-Audius e Jamendo (catálogos de artistas independentes), Internet Archive
+Audius, Jamendo via Openverse (sem chave) e Internet Archive
 (coleções abertas/licenciadas), arquivos próprios em ./music e, como fallback
 explicitamente rotulado, preview oficial de 30s da Deezer.
 Rádio pública é apenas complemento.
@@ -48,7 +48,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -410,24 +410,76 @@ def deezer_chart(limit: int = 25) -> list[Track]:
     return out
 
 
+def collect_jobs(jobs, timeout: int = 25) -> list[Track]:
+    """Roda fontes em paralelo; fonte lenta/quebrada não derruba a busca."""
+    out: list[Track] = []
+    if not jobs:
+        return out
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs)))
+    futures = [pool.submit(j) for j in jobs]
+    try:
+        for fut in concurrent.futures.as_completed(futures, timeout=timeout):
+            try:
+                out.extend(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                log.warning("fonte de musica falhou: %s", exc)
+    except concurrent.futures.TimeoutError:
+        log.warning("fonte de musica estourou %ss; usando o que chegou", timeout)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def is_full_song(track: Track) -> bool:
+    """Completa de verdade: sem preview e duração de música (não clipe/mix gigante)."""
+    if track.preview:
+        return False
+    if track.duration is None:
+        return True
+    return 60 <= track.duration <= 900
+
+
+def openverse_search(query: str, limit: int = 10) -> list[Track]:
+    """Openverse (WordPress) sem chave: devolve faixas completas CC, muito Jamendo.
+
+    É o caminho para Jamendo completo sem JAMENDO_CLIENT_ID. Filtra só
+    música com duração de faixa (60s-15min), fora pronúncia/efeito sonoro.
+    """
+    if not query.strip():
+        return []
+    data = http_json(qs("https://api.openverse.org/v1/audio/", {
+        "q": query, "page_size": limit, "categories": "music",
+        "filter_dead": "false"}), timeout=20)
+    out = []
+    for item in data.get("results", []):
+        url = item.get("url") or ""
+        duration_ms = item.get("duration") or 0
+        duration = int(duration_ms / 1000) if duration_ms else None
+        if not url.startswith("https://") or not duration or not (60 <= duration <= 900):
+            continue
+        if item.get("source") not in {"jamendo", "soundcloud", "wikimedia_audio", "ccmixter"}:
+            continue
+        out.append(Track(title=item.get("title") or "Sem título",
+                         artist=item.get("creator") or "", url=url,
+                         source=f"Openverse/{item.get('source')}", duration=duration,
+                         genre=", ".join(t.get("name", "") for t in (item.get("tags") or [])[:3]),
+                         license=f"CC {item.get('license', '')} {item.get('license_version', '')}".strip(),
+                         page_url=item.get("foreign_landing_url") or ""))
+    return out
+
+
 def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                allow_preview: bool = True) -> list[Track]:
-    jobs: list[tuple[str, Any]] = [
-        ("own", lambda: own_music(query)),
-        ("audius", lambda: audius_search(query, 8)),
-        ("jamendo", lambda: jamendo_search(query, limit=8)),
-        ("archive", lambda: archive_search(query, 4)),
+    jobs = [
+        lambda: own_music(query),
+        lambda: audius_search(query, 8),
+        lambda: jamendo_search(query, limit=8),
+        lambda: openverse_search(query, 10),
+        lambda: archive_search(query, 4),
     ]
     if allow_preview:
-        jobs.append(("deezer", lambda: deezer_preview_search(query, 5)))
-    tracks: list[Track] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        futures = {pool.submit(fn): name for name, fn in jobs}
-        for fut in concurrent.futures.as_completed(futures, timeout=25):
-            try:
-                tracks.extend(fut.result())
-            except Exception as exc:
-                log.warning("fonte %s falhou: %s", futures[fut], exc)
+        jobs.append(lambda: deezer_preview_search(query, 5))
+    tracks = collect_jobs(jobs)
     seen: set[tuple[str, str, bool]] = set()
     ranked = []
     for track in tracks:
@@ -437,16 +489,40 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
             continue
         seen.add(key)
         ranked.append(track)
-    ranked.sort(key=lambda t: t.score, reverse=True)
-    return ranked[:limit]
 
+    # Ranking em faixas (v0.5.1): completa do artista certo > preview
+    # oficial do original > cover/versao completa > preview fraco.
+    # Antes era so score numerico e um preview exato podia passar na
+    # frente de completa boa (bonus de completa era so +25).
+    q, wanted_title, wanted_artist = norm(query), norm(title), norm(artist)
+    cover_words = ("cover", "karaoke", "guia", "instrumental", "tribute", "remix contest")
+    def tier(t: Track) -> int:
+        tt, aa = norm(t.title), norm(t.artist)
+        title_match = bool((wanted_title and (tt == wanted_title or wanted_title in tt))
+                           or (tt and len(tt) > 3 and tt in q))
+        artist_known = bool(wanted_artist or (aa and aa in q))
+        artist_match = bool((wanted_artist and (aa == wanted_artist or wanted_artist in aa))
+                            or (aa and aa in q))
+        is_cover = any(w in tt for w in cover_words) and not any(w in q for w in cover_words)
+        strong = title_match and (artist_match or not artist_known) and not is_cover
+        if is_full_song(t) and strong:
+            return 0
+        if t.preview and strong:
+            return 1
+        if is_full_song(t) and title_match:
+            return 2  # cover/versao completa do titulo pedido
+        if is_full_song(t):
+            return 3
+        return 4
+    ranked.sort(key=lambda t: (tier(t), -t.score))
+    return ranked[:limit]
 
 GENRE_TERMS = {
     "sertanejo": "sertanejo", "modao": "sertanejo raiz modão", "forro": "forró",
     "funk": "funk brasileiro", "pagode": "pagode", "samba": "samba", "mpb": "MPB",
     "pop": "pop", "rock": "rock", "rock classico": "classic rock", "jazz": "jazz",
     "latina": "latin pop reggaeton", "eletronica": "electronic dance", "gospel": "gospel",
-    "rap": "hip hop rap", "anos 80": "80s hits", "anos 90": "90s hits",
+    "rap": "hip hop rap", "anos 80": "80s synthwave retro", "anos 90": "90s dance pop",
     "anos 2000": "2000s hits", "antiga": "oldies classic hits", "atual": "top hits 2026",
 }
 AUDIUS_GENRES = {"eletronica": "Electronic", "dance": "Dance", "rap": "Hip-Hop/Rap", "hip hop": "Hip-Hop/Rap",
@@ -455,56 +531,79 @@ AUDIUS_GENRES = {"eletronica": "Electronic", "dance": "Dance", "rap": "Hip-Hop/R
 
 def random_track(genre: str = "", era: str = "", country: str = "", language: str = "",
                  mood: str = "", current_only: bool = False) -> Track | None:
+    """Aleatória NUNCA é preview de 30s (v0.5.1).
+
+    Causa do bug ao vivo (2026-12-15): as fontes Deezer (chart/busca,
+    sempre preview) entravam no mesmo bolo e o filtro de relevância
+    podia eliminar as completas (cujo gênero/título não continha as
+    palavras do pedido), sobrando só preview para sortear. Agora Deezer
+    saiu da aleatória, relevância/década filtram só dentro das
+    completas e, se o filtro zerar, volta para todas as completas.
+    """
     genre_n, era_n = norm(genre), norm(era)
     term = GENRE_TERMS.get(genre_n, genre)
     if era_n in {"atual", "nova", "novas", "2026", "deste ano"}:
         current_only = True
     if era_n and era_n not in {"atual", "nova", "novas", "2026", "deste ano"}:
-        term = f"{term} {era}".strip()
+        term = f"{term} {GENRE_TERMS.get(era_n, era)}".strip()
     if country:
         term = f"{term} {country}".strip()
     if language:
         term = f"{term} {language}".strip()
     if mood:
         term = f"{term} {mood}".strip()
+    search_term = term or "music"
 
-    candidates: list[Track] = []
     jobs = []
     if current_only:
         jobs += [lambda: audius_trending(AUDIUS_GENRES.get(genre_n, ""), 25),
-                 lambda: jamendo_search(tags=term, limit=20, order="popularity_week"),
-                 lambda: deezer_chart(25)]
-    jobs += [lambda: audius_search(term or "music", 20),
-             lambda: jamendo_search(query=term, tags=term, limit=20, order="popularity_total"),
-             lambda: archive_search(term or "music", 5),
-             lambda: deezer_preview_search(term or "music", 10),
+                 lambda: jamendo_search(tags=search_term, limit=20, order="popularity_week")]
+    jobs += [lambda: audius_search(search_term, 20),
+             lambda: jamendo_search(query=search_term, tags=search_term, limit=20, order="popularity_total"),
+             lambda: openverse_search(search_term, 15),
+             lambda: archive_search(search_term, 5),
              lambda: own_music()]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-        for fut in concurrent.futures.as_completed([pool.submit(j) for j in jobs], timeout=25):
-            try:
-                candidates.extend(fut.result())
-            except Exception as exc:
-                log.warning("random source falhou: %s", exc)
-    # era numérica: filtra quando há ano conhecido; se zerar, mantém candidatos
+    candidates = [t for t in collect_jobs(jobs) if is_full_song(t)]
+    if not candidates:
+        # Último recurso completo: em alta no Audius, sem preview.
+        try:
+            candidates = [t for t in audius_trending(AUDIUS_GENRES.get(genre_n, ""), 25)
+                          if is_full_song(t)]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("audius trending fallback falhou: %s", exc)
+    if not candidates:
+        return None
+    pool_tracks = candidates
+    if current_only:
+        # atual de verdade: em alta ou lancamento recente, nao arquivo antigo
+        recent = [t for t in pool_tracks
+                  if "em alta" in t.source or (t.year and t.year >= 2024)]
+        if len(recent) >= 5:
+            pool_tracks = recent
+    # década pedida: ano na década ou desconhecido; upload recente com
+    # "anos 80" no titulo nao e musica dos anos 80
     m = re.search(r"(19|20)\d0", era_n)
     if m:
         decade = int(m.group(0))
-        filtered = [t for t in candidates if t.year and decade <= t.year < decade + 10]
-        if filtered:
-            candidates = filtered
-    # relevância ao pedido (gênero/era) antes de sortear, para não vir qualquer coisa
-    words = {w for w in norm(term).split() if len(w) > 2}
-    def relevance(t: Track) -> int:
-        hay = norm(f"{t.title} {t.artist} {t.genre}")
-        return sum(1 for w in words if w in hay)
+        in_decade = [t for t in pool_tracks if t.year and decade <= t.year < decade + 10]
+        if len(in_decade) >= 3:
+            pool_tracks = in_decade + [t for t in pool_tracks if not t.year]
+        # sem faixa da decada nas fontes legais, fica o estilo da epoca
+        # (ex.: synthwave anos 80) completa, em vez de preview do hit
+    # relevância ao gênero/era, só entre completas e sem zerar o bolo
+    words = {w for w in norm(term).split() if len(w) > 2 and not w.isdigit() and w not in {"anos", "hits", "music", "atual"}}
     if words:
-        best = max((relevance(t) for t in candidates), default=0)
+        def relevance(t: Track) -> int:
+            hay = norm(f"{t.title} {t.artist} {t.genre} {t.source}")
+            return sum(1 for w in words if w in hay)
+        best = max((relevance(t) for t in pool_tracks), default=0)
         if best:
-            candidates = [t for t in candidates if relevance(t) >= max(1, best - 1)]
-    full = [t for t in candidates if not t.preview]
-    pool_tracks = full or candidates
-    return random.choice(pool_tracks) if pool_tracks else None
-
+            relevant = [t for t in pool_tracks if relevance(t) >= max(1, best - 1)]
+            if relevant:
+                pool_tracks = relevant
+    # prefere duração típica de música quando houver escolha
+    typical = [t for t in pool_tracks if t.duration and 90 <= t.duration <= 600]
+    return random.choice(typical or pool_tracks)
 
 # Rádios públicas verificadas em 15/12/2026 (complemento, programação ao vivo).
 RADIOS = {
@@ -733,7 +832,7 @@ def tool_defs() -> list[dict[str, Any]]:
         return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
     s = {"type": "string"}
     return [
-        {"name": "play_music", "description": "ÚNICA tool para TOCAR áudio: música específica se query/title/artist vierem; aleatória, atual ou antiga, do mundo todo, se não vierem (genre/era/country/language/mood/current_only); rádio online ao vivo se radio=true ou category vier (ex.: hits atuais, sertanejo, forró, anos 80, rock, jazz). Use sempre para tocar/colocar/ouvir música ou rádio, qualquer uma, surpresa, atual/deste ano ou antiga. current_only=true para atual. A placa busca o comando sozinha e toca após a conversa; você só anuncia o retorno curto, sem chamar nenhuma outra ferramenta. Nunca diga que só há música chinesa sem chamar.",
+        {"name": "play_music", "description": "ÚNICA tool para TOCAR áudio: música específica se query/title/artist vierem; aleatória, atual ou antiga, do mundo todo, se não vierem (genre/era/country/language/mood/current_only); rádio online ao vivo se radio=true ou category vier (ex.: hits atuais, sertanejo, forró, anos 80, rock, jazz). Use sempre para tocar/colocar/ouvir música ou rádio, qualquer uma, surpresa, atual/deste ano ou antiga. current_only=true para atual. Aleatória sempre completa, nunca preview de 30s; preview só em pedido específico sem completa, e o anúncio avisa. A placa busca o comando sozinha e toca após a conversa; você só anuncia o retorno curto, sem chamar nenhuma outra ferramenta. Nunca diga que só há música chinesa sem chamar.",
          "inputSchema": obj({"query": {**s, "description": "Música e artista; vazio = aleatória"}, "title": s, "artist": s,
                              "genre": s, "era": {**s, "description": "atual, anos 80, anos 90, antiga etc."},
                              "country": s, "language": s, "mood": s,
@@ -769,14 +868,30 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         name, args = "play_radio", {**args, "category": category}
     if name in {"play_music", "play_song"}:
         query = str(args.get("query") or f"{args.get('title','')} {args.get('artist','')}").strip()
+        # O modelo as vezes preenche query com o pedido generico
+        # ("musica aleatoria atual"); isso e aleatoria, nao busca especifica
+        # (busca especifica com essas palavras caia em preview da Deezer).
+        qn = norm(query)
+        generic = bool(qn) and not args.get("title") and not args.get("artist") and any(
+            w in qn for w in ("aleatoria", "aleatorio", "qualquer", "surpresa", "tanto faz")) or qn in {
+            "musica", "musica atual", "musica nova", "uma musica", "toca uma musica",
+            "musica antiga", "hits atuais", "top hits"}
+        if generic:
+            args = {**args, "genre": args.get("genre") or next(
+                        (g for g in GENRE_TERMS if g in qn), ""),
+                    "era": args.get("era") or ("anos 80" if "anos 80" in qn else
+                                               "anos 90" if "anos 90" in qn else
+                                               "atual" if "atual" in qn or "nova" in qn else
+                                               "antiga" if "antiga" in qn else ""),
+                    "current_only": bool(args.get("current_only")) or "atual" in qn}
+            query = ""
         if name == "play_music" and not query:
             track = random_track(genre=str(args.get("genre") or ""), era=str(args.get("era") or ""),
                                  country=str(args.get("country") or ""), language=str(args.get("language") or ""),
                                  mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
             if not track:
                 return text_result("Não consegui achar uma música aleatória agora. Tente um gênero, por exemplo sertanejo ou rock clássico.", error=True)
-            kind = "preview oficial de 30 segundos" if track.preview else "música completa"
-            return play_result(track, f"Tocando {track.label}, {kind}.")
+            return play_result(track, f"Tocando {track.label}, música completa.")
         allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
         tracks = search_all(query, str(args.get("title") or ""), str(args.get("artist") or ""),
                             limit=8, allow_preview=allow_preview)
@@ -784,7 +899,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
         track = tracks[0]
         if track.preview:
-            spoken = f"Tocando preview oficial de 30 segundos de {track.label}."
+            spoken = f"Só achei a prévia oficial de 30 segundos de {track.label}; não é a música completa."
         else:
             spoken = f"Tocando {track.label}."
         return play_result(track, spoken)
@@ -804,8 +919,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                              mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
         if not track:
             return text_result("Não consegui achar uma música aleatória agora. Tente pedir um gênero, por exemplo sertanejo, rock clássico ou hits atuais.", error=True)
-        kind = "preview oficial de 30 segundos" if track.preview else "música completa"
-        return play_result(track, f"Tocando {track.label}, {kind}.")
+        return play_result(track, f"Tocando {track.label}, música completa.")
     if name == "play_radio":
         category = str(args.get("category") or "hits atuais")
         found = RADIOS.get(norm(category))
