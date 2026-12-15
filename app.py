@@ -46,7 +46,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 USER_AGENT = f"{APP_NAME}/{VERSION} (personal Xiaozhi MCP; contact via GitHub repo)"
 TZ = ZoneInfo(os.getenv("TIMEZONE", "America/Sao_Paulo"))
 ROOT = Path(__file__).resolve().parent
@@ -666,22 +666,16 @@ def tool_defs() -> list[dict[str, Any]]:
         return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
     s = {"type": "string"}
     return [
-        {"name": "play_music", "description": "TOCAR música: específica se query/title/artist vierem; aleatória/atual/antiga se não vierem. Use sempre para tocar/colocar/ouvir música, qualquer uma, surpresa, gênero, década, país, idioma ou clima. current_only=true para atual/deste ano. Retorna áudio para a placa; nunca diga que só há música chinesa sem chamar.",
+        {"name": "play_music", "description": "ÚNICA tool para TOCAR áudio: música específica se query/title/artist vierem; aleatória, atual ou antiga, do mundo todo, se não vierem (genre/era/country/language/mood/current_only); rádio online ao vivo se radio=true ou category vier (ex.: hits atuais, sertanejo, forró, anos 80, rock, jazz). Use sempre para tocar/colocar/ouvir música ou rádio, qualquer uma, surpresa, atual/deste ano ou antiga. current_only=true para atual. Retorna áudio para a placa; nunca diga que só há música chinesa sem chamar.",
          "inputSchema": obj({"query": {**s, "description": "Música e artista; vazio = aleatória"}, "title": s, "artist": s,
-                             "genre": s, "era": s, "country": s, "language": s, "mood": s,
+                             "genre": s, "era": {**s, "description": "atual, anos 80, anos 90, antiga etc."},
+                             "country": s, "language": s, "mood": s,
                              "current_only": {"type": "boolean"},
+                             "radio": {"type": "boolean", "description": "true para rádio ao vivo"},
+                             "category": {**s, "description": "Categoria da rádio, ex.: sertanejo atual"},
                              "allow_preview": {"type": "boolean", "default": True}})},
-        {"name": "play_song", "description": "TOCAR música específica pelo nome e/ou artista, de qualquer país e época, antiga ou atual. Use sempre que o usuário pedir 'toca', 'coloca' ou 'quero ouvir' uma música/artista. Procura primeiro áudio completo legal (arquivos próprios, Audius, Jamendo, Internet Archive); se só houver preview oficial de 30 segundos, avisa claramente. Nunca diga que não pode tocar sem chamar esta tool.",
-         "inputSchema": obj({"query": {**s, "description": "Nome da música e artista, ex.: Evidências Chitãozinho e Xororó"},
-                             "title": s, "artist": s,
-                             "allow_preview": {"type": "boolean", "description": "Permitir preview de 30s se não houver completa", "default": True}}, ["query"])},
         {"name": "search_song", "description": "Pesquisar uma música específica pelo nome/artista e listar o que foi encontrado (completa ou preview de 30s), sem tocar ainda.",
          "inputSchema": obj({"query": s, "limit": {"type": "integer", "minimum": 1, "maximum": 10}}, ["query"])},
-        {"name": "play_random_song", "description": "TOCAR uma música aleatória/surpresa, atual ou antiga, do mundo todo. Use para 'toca qualquer música', 'música aleatória', 'surpreende', com gênero, década/era, país, idioma ou clima opcionais. current_only=true para música atual/deste ano/em alta.",
-         "inputSchema": obj({"genre": s, "era": {**s, "description": "atual, anos 80, anos 90, antiga etc."},
-                             "country": s, "language": s, "mood": s, "current_only": {"type": "boolean"}})},
-        {"name": "play_radio", "description": "Complemento: tocar rádio online pública ao vivo por estilo/época (hits atuais, sertanejo atual, forró, anos 80/90, rock clássico, jazz). Rádio toca a programação ao vivo, não uma música específica.",
-         "inputSchema": obj({"category": s}, ["category"])},
         {"name": "stop_music", "description": "Explicar como parar a música no aparelho. Use quando pedirem para parar/pausar.",
          "inputSchema": obj({})},
         {"name": "get_news", "description": "Buscar notícias atualizadas do Brasil e do mundo por tema ou assunto: geral, esporte, futebol, Corinthians, política, economia, tecnologia, entretenimento. Use sempre para 'notícias de hoje', 'o que aconteceu', placar/assunto atual. Responda com fonte e data/hora; nunca mande o usuário visitar um site.",
@@ -700,6 +694,12 @@ def tool_defs() -> list[dict[str, Any]]:
 
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     STATE["tools_calls"] += 1
+    if name == "play_music" and (args.get("radio") or args.get("category")
+                                  or "radio" in norm(str(args.get("query") or ""))):
+        category = str(args.get("category") or args.get("genre") or "").strip()
+        if not category:
+            category = norm(str(args.get("query") or "")).replace("radio", " ").strip() or "hits atuais"
+        name, args = "play_radio", {**args, "category": category}
     if name in {"play_music", "play_song"}:
         query = str(args.get("query") or f"{args.get('title','')} {args.get('artist','')}").strip()
         if name == "play_music" and not query:
