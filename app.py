@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.1"
+VERSION = "0.7.3"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -193,6 +193,11 @@ def play_track(play_id: str) -> Track | None:
 # de comecar a tocar e o NotifyPlayer troca a linha pelo relogio do audio.
 # Sem letra sincronizada, a placa mostra so titulo/artista, como antes.
 LYRICS_REGISTRY: dict[str, dict[str, Any]] = {}
+# Diagnostico visivel no endpoint raiz (sem pedir logs ao Joao):
+# ultima busca de letra e ultimo comando entregue a placa.
+LAST_LYRICS: dict[str, Any] = {"track": None, "lines": None, "error": None, "at": None}
+LAST_COMMAND: dict[str, Any] = {"title": None, "lyrics_lines": None, "at": None}
+_LYRICS_CACHE: dict[str, list[list[Any]]] = {}
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 
@@ -232,14 +237,17 @@ def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
     title, artist = _lyrics_clean_name(title), _lyrics_clean_name(artist)
     if not title or not artist or norm(artist) in {"radio online ao vivo", "desconhecido"}:
         return []
+    cache_key = f"{norm(artist)}|{norm(title)}"
+    if cache_key in _LYRICS_CACHE:
+        return [list(ln) for ln in _LYRICS_CACHE[cache_key]]
     candidates: list[dict[str, Any]] = []
     try:
         data = http_json(qs("https://lrclib.net/api/get",
                             {"artist_name": artist, "track_name": title}), timeout=8)
         if isinstance(data, dict):
             candidates.append(data)
-    except Exception:
-        pass
+    except Exception as exc:
+        LAST_LYRICS["error"] = f"lrclib get: {type(exc).__name__}: {exc}"[:160]
     if not any(c.get("syncedLyrics") for c in candidates):
         for params in ({"track_name": title, "artist_name": artist},
                        {"q": f"{title} {artist}"}):
@@ -247,8 +255,8 @@ def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
                 data = http_json(qs("https://lrclib.net/api/search", params), timeout=8)
                 if isinstance(data, list):
                     candidates.extend(x for x in data if isinstance(x, dict))
-            except Exception:
-                pass
+            except Exception as exc:
+                LAST_LYRICS["error"] = f"lrclib search: {type(exc).__name__}: {exc}"[:160]
             if any(c.get("syncedLyrics") for c in candidates):
                 break
     best: list[list[Any]] = []
@@ -270,7 +278,10 @@ def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
         if score > best_score:
             best, best_score = lines, score
     # Sem casamento minimo de titulo, nao mostra letra de outra musica.
-    return best if best_score >= 1.5 else []
+    result = best if best_score >= 1.5 else []
+    if result:
+        _LYRICS_CACHE[cache_key] = [list(ln) for ln in result]
+    return result
 
 
 def fetch_lyrics_for(track: Track, wanted_title: str = "", wanted_artist: str = "") -> list[list[Any]]:
@@ -307,6 +318,9 @@ def start_lyrics_fetch(play_id: str, track: Track, wanted_title: str = "",
         for key in [k for k, v in LYRICS_REGISTRY.items() if v["expires"] < time.time()]:
             LYRICS_REGISTRY.pop(key, None)
     log.info("LETRA %s: %s linhas sincronizadas", track.label, len(lines))
+    LAST_LYRICS.update({"track": track.label, "lines": len(lines),
+                        "at": fmt_dt(),
+                        "error": LAST_LYRICS.get("error") if not lines else None})
     return lines
 
 
@@ -328,7 +342,10 @@ def lyrics_for(play_id: str, wait_seconds: float = 6.0) -> list[list[Any]]:
 # Então o modelo sai do caminho: play_music só registra o comando aqui e
 # anuncia; o firmware consulta /device/next quando está idle e toca.
 PENDING_COMMAND: dict[str, Any] | None = None
-PENDING_TTL_SECONDS = 120
+# 600 s (era 120): em 2026-12-15 a placa ficou "escutando" apos o anuncio
+# dos Smiths, os retries de polling nao entregaram o comando e o TTL de
+# 120 s venceu antes de o BOOT voltar ao relogio -- nao tocou nada.
+PENDING_TTL_SECONDS = 600
 
 
 def set_pending_command(command: dict[str, Any]) -> None:
@@ -1475,6 +1492,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         body = json.dumps({"service": APP_NAME, "version": VERSION, "xiaozhi_connected": STATE["connected"],
                             "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
                            "reminders_pending": len(_pending_reminders(_load_reminders())),
+                           "last_lyrics": LAST_LYRICS,
+                           "last_command": LAST_COMMAND,
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1486,6 +1505,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         """Comando pendente para a placa (polling do firmware, consome 1x)."""
         command = take_pending_command() or take_due_reminder_command()
         if command:
+            LAST_COMMAND.update({
+                "title": command.get("title"),
+                "lyrics_lines": len(command.get("lyrics_lines") or []),
+                "at": fmt_dt()})
             log.info("COMANDO ENTREGUE A PLACA acao=%s id=%s titulo=%s",
                      command.get("action"), command.get("id", "-"),
                      command.get("title", "-"))
