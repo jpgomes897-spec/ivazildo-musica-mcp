@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -211,9 +211,25 @@ def parse_lrc(synced: str, limit: int = 120) -> list[list[Any]]:
     return lines[:limit]
 
 
+def _lyrics_clean_name(text: str) -> str:
+    """Remove sufixos que quebram o casamento no LRCLIB."""
+    t = clean_text(text, 100)
+    t = re.sub(r"\((?:[^)]*(?:ao vivo|live|remaster|feat\.?|ft\.?|vers[aã]o|ac[uú]stic)[^)]*)\)", "", t, flags=re.I)
+    t = re.sub(r"\[(?:[^\]]*)\]", "", t)
+    t = re.sub(r"\s[-–—]\s*(ao vivo|live|remaster.*|vers[aã]o.*)$", "", t, flags=re.I)
+    t = re.sub(r"\s+(?:feat\.?|ft\.?|com)\s+.*$", "", t, flags=re.I)
+    return clean_text(t, 100)
+
+
 def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
-    """Linhas [ms, texto] do LRCLIB; [] se nao houver (sem erro)."""
-    title, artist = clean_text(title, 100), clean_text(artist, 100)
+    """Linhas [ms, texto] do LRCLIB; [] se nao houver (sem erro).
+
+    v0.7.1: tenta titulo/artista limpos, /api/get e busca fuzzy
+    /api/search (q livre), pontuando por semelhanca normalizada
+    (sem acento). Antes, metadado tipo "Legiao Urbana" x
+    "Legião Urbana" ou sufixo "(Ao Vivo)" podia zerar a letra.
+    """
+    title, artist = _lyrics_clean_name(title), _lyrics_clean_name(artist)
     if not title or not artist or norm(artist) in {"radio online ao vivo", "desconhecido"}:
         return []
     candidates: list[dict[str, Any]] = []
@@ -224,48 +240,74 @@ def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
             candidates.append(data)
     except Exception:
         pass
-    if not candidates or not candidates[0].get("syncedLyrics"):
-        try:
-            data = http_json(qs("https://lrclib.net/api/search",
-                                {"track_name": title, "artist_name": artist}), timeout=8)
-            if isinstance(data, list):
-                candidates.extend(x for x in data if isinstance(x, dict))
-        except Exception:
-            pass
+    if not any(c.get("syncedLyrics") for c in candidates):
+        for params in ({"track_name": title, "artist_name": artist},
+                       {"q": f"{title} {artist}"}):
+            try:
+                data = http_json(qs("https://lrclib.net/api/search", params), timeout=8)
+                if isinstance(data, list):
+                    candidates.extend(x for x in data if isinstance(x, dict))
+            except Exception:
+                pass
+            if any(c.get("syncedLyrics") for c in candidates):
+                break
     best: list[list[Any]] = []
     best_score = -1.0
-    for cand in candidates[:8]:
+    for cand in candidates[:20]:
         lines = parse_lrc(str(cand.get("syncedLyrics") or ""))
         if len(lines) < 3:
             continue
+        ct, ca = norm(str(cand.get("trackName") or "")), norm(str(cand.get("artistName") or ""))
         score = 0.0
-        if norm(str(cand.get("trackName") or "")) == norm(title):
-            score += 2
-        if norm(str(cand.get("artistName") or "")) == norm(artist):
-            score += 2
+        if ct == norm(title):
+            score += 3
+        elif ct and (ct in norm(title) or norm(title) in ct):
+            score += 1.5
+        if ca == norm(artist):
+            score += 3
+        elif ca and (ca in norm(artist) or norm(artist) in ca):
+            score += 1.5
         if score > best_score:
             best, best_score = lines, score
-    return best
+    # Sem casamento minimo de titulo, nao mostra letra de outra musica.
+    return best if best_score >= 1.5 else []
 
 
-def start_lyrics_fetch(play_id: str, track: Track) -> None:
+def fetch_lyrics_for(track: Track, wanted_title: str = "", wanted_artist: str = "") -> list[list[Any]]:
+    """Letra pela faixa tocada; se falhar, pelo pedido original do Joao."""
+    lines = fetch_synced_lyrics(track.title, track.artist)
+    if not lines and (wanted_title or wanted_artist):
+        lines = fetch_synced_lyrics(wanted_title or track.title,
+                                    wanted_artist or track.artist)
+    if lines and track.preview and track.duration:
+        # Preview de 30s: so linhas que cabem; a primeira entra cedo
+        # na tela (intro longa, ex. Tempo Perdido: 1a linha aos 20s,
+        # a tela ficava so no titulo e parecia "sem letra").
+        limit_ms = (track.duration + 2) * 1000
+        lines = [ln for ln in lines if ln[0] <= limit_ms] or lines[:2]
+    return lines
+
+
+def start_lyrics_fetch(play_id: str, track: Track, wanted_title: str = "",
+                       wanted_artist: str = "") -> list[list[Any]]:
+    """Busca a letra AGORA (antes de entregar o comando a placa).
+
+    v0.7.0 buscava em thread e a placa podia baixar /lyrics antes
+    de ficar pronta (espera de 6s no servico x timeout de 9s na
+    placa, LRCLIB lento no Render = letra vazia). Agora o comando
+    so sai com a letra pronta e as linhas vao embutidas nele.
+    """
+    try:
+        lines = fetch_lyrics_for(track, wanted_title, wanted_artist)
+    except Exception as exc:  # nunca derrubar o servico por letra
+        log.warning("letra falhou (%s): %s", track.label, exc)
+        lines = []
     with REGISTRY_LOCK:
-        LYRICS_REGISTRY[play_id] = {"lines": None, "expires": time.time() + 3600}
+        LYRICS_REGISTRY[play_id] = {"lines": lines, "expires": time.time() + 3600}
         for key in [k for k, v in LYRICS_REGISTRY.items() if v["expires"] < time.time()]:
             LYRICS_REGISTRY.pop(key, None)
-
-    def worker() -> None:
-        try:
-            lines = fetch_synced_lyrics(track.title, track.artist)
-        except Exception as exc:  # nunca derrubar o servico por letra
-            log.warning("letra falhou (%s): %s", track.label, exc)
-            lines = []
-        with REGISTRY_LOCK:
-            if play_id in LYRICS_REGISTRY:
-                LYRICS_REGISTRY[play_id]["lines"] = lines
-        log.info("LETRA %s: %s linhas sincronizadas", track.label, len(lines))
-
-    threading.Thread(target=worker, daemon=True, name="lyrics").start()
+    log.info("LETRA %s: %s linhas sincronizadas", track.label, len(lines))
+    return lines
 
 
 def lyrics_for(play_id: str, wait_seconds: float = 6.0) -> list[list[Any]]:
@@ -957,7 +999,8 @@ def radio_browser_search(category: str) -> Track | None:
     return None
 
 
-def play_result(track: Track, spoken: str) -> dict[str, Any]:
+def play_result(track: Track, spoken: str, wanted_title: str = "",
+                wanted_artist: str = "") -> dict[str, Any]:
     """Registra comando pendente; a placa busca e toca sozinha.
 
     A nuvem oficial não chama resources/read nem o modelo chama
@@ -968,12 +1011,13 @@ def play_result(track: Track, spoken: str) -> dict[str, Any]:
     """
     register_track(track)
     play_id = register_play(track)
-    start_lyrics_fetch(play_id, track)
+    lyrics_lines = start_lyrics_fetch(play_id, track, wanted_title, wanted_artist)
     set_pending_command({
         "action": "play",
         "id": play_id,
         "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
         "lyrics_url": f"{PUBLIC_BASE_URL}/lyrics/{play_id}",
+        "lyrics_lines": lyrics_lines[:80],
         "title": clean_text(track.label, 60),
         "format": track_format(track),
     })
@@ -1233,7 +1277,8 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             spoken = f"Só achei a prévia oficial de 30 segundos de {track.label}; não é a música completa."
         else:
             spoken = f"Tocando {track.label}."
-        return play_result(track, spoken)
+        return play_result(track, spoken, str(args.get("title") or ""),
+                           str(args.get("artist") or ""))
     if name == "search_song":
         query = str(args.get("query") or "")
         tracks = search_all(query, limit=int(args.get("limit") or 8))
