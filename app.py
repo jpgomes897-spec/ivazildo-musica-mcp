@@ -46,7 +46,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -174,6 +174,32 @@ def play_track(play_id: str) -> Track | None:
             return None
         item["expires"] = time.time() + 3600
         return item["track"]
+
+
+# Comando pendente para a placa buscar sozinha (polling em /device/next).
+# Provado ao vivo (2026-12-15): o modelo anuncia a música mas nunca chama
+# self.music.play_url, mesmo com ordem imperativa e revínculo do aparelho.
+# Então o modelo sai do caminho: play_music só registra o comando aqui e
+# anuncia; o firmware consulta /device/next quando está idle e toca.
+PENDING_COMMAND: dict[str, Any] | None = None
+PENDING_TTL_SECONDS = 120
+
+
+def set_pending_command(command: dict[str, Any]) -> None:
+    global PENDING_COMMAND
+    with REGISTRY_LOCK:
+        PENDING_COMMAND = {**command, "expires": time.time() + PENDING_TTL_SECONDS}
+
+
+def take_pending_command() -> dict[str, Any] | None:
+    """Entrega o comando uma única vez (consome ao entregar)."""
+    global PENDING_COMMAND
+    with REGISTRY_LOCK:
+        command, PENDING_COMMAND = PENDING_COMMAND, None
+    if not command or command["expires"] < time.time():
+        return None
+    command.pop("expires", None)
+    return command
 
 
 def track_format(track: Track) -> str:
@@ -500,36 +526,28 @@ def radio_browser_search(category: str) -> Track | None:
 
 
 def play_result(track: Track, spoken: str) -> dict[str, Any]:
-    """Instrui o modelo a tocar na placa via tool de dispositivo.
+    """Registra comando pendente; a placa busca e toca sozinha.
 
-    Provado ao vivo (2026-12-15): a nuvem oficial xiaozhi.me nunca chama
-    resources/read para MCP customizado, então ResourceLink não toca nada.
-    Quem toca é o firmware customizado (self.music.play_url), baixando o
-    áudio do proxy /play/<id> deste serviço. URL curta = o modelo copia
-    sem manglar; retorno bem abaixo do limite de ~1024 bytes da nuvem.
+    A nuvem oficial não chama resources/read nem o modelo chama
+    self.music.play_url (provado ao vivo em 2026-12-15). O firmware
+    customizado faz polling em /device/next quando idle, recebe este
+    comando uma única vez e baixa o áudio do proxy /play/<id>.
+    O retorno para o modelo é só o anúncio curto.
     """
     register_track(track)
     play_id = register_play(track)
-    url = f"{PUBLIC_BASE_URL}/play/{play_id}"
-    title = clean_text(track.label, 60)
-    call = json.dumps({"url": url, "title": title, "format": track_format(track)},
-                      ensure_ascii=False)
-    # Ordem direta, antes de qualquer fala: no teste ao vivo de 2026-12-15
-    # o modelo só anunciou a música e nunca chamou a tool do dispositivo
-    # (nenhum /play/<id> nos logs). JSON exato = copiar sem interpretar.
-    text = (
-        "AÇÃO OBRIGATÓRIA AGORA, antes de responder ao usuário: chame a "
-        f"ferramenta de dispositivo self.music.play_url com exatamente estes "
-        f"argumentos JSON: {call}. Não anuncie a música, não diga que está "
-        "tocando e não encerre a conversa antes dessa chamada. Só depois dela, "
-        f"confirme curto: \"{clean_text(spoken, 120)}\" "
-        "Se self.music.play_url não estiver disponível nesta conversa, diga "
-        "exatamente: \"A ferramenta de música da placa não está disponível "
-        "nesta conversa.\" Não invente outra URL nem outra ferramenta."
-    )
-    log.info("play_music preparou /play/%s (%s); aguardando self.music.play_url",
+    set_pending_command({
+        "action": "play",
+        "id": play_id,
+        "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
+        "title": clean_text(track.label, 60),
+        "format": track_format(track),
+    })
+    log.info("play_music registrou comando /play/%s (%s); aguardando a placa buscar em /device/next",
              play_id, track.source)
-    return {"content": [{"type": "text", "text": text}], "isError": False}
+    return {"content": [{"type": "text", "text": clean_text(spoken, 160)}],
+            "isError": False}
+
 
 def text_result(text: str, structured: dict[str, Any] | None = None, error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}],
@@ -702,7 +720,7 @@ def tool_defs() -> list[dict[str, Any]]:
         return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
     s = {"type": "string"}
     return [
-        {"name": "play_music", "description": "ÚNICA tool para TOCAR áudio: música específica se query/title/artist vierem; aleatória, atual ou antiga, do mundo todo, se não vierem (genre/era/country/language/mood/current_only); rádio online ao vivo se radio=true ou category vier (ex.: hits atuais, sertanejo, forró, anos 80, rock, jazz). Use sempre para tocar/colocar/ouvir música ou rádio, qualquer uma, surpresa, atual/deste ano ou antiga. current_only=true para atual. FLUXO EM DUAS ETAPAS: esta tool só encontra a música e devolve uma ordem; para tocar de verdade você DEVE em seguida chamar a ferramenta de dispositivo self.music.play_url com os argumentos JSON exatos que ela devolver, antes de anunciar qualquer coisa. Nunca diga que só há música chinesa sem chamar.",
+        {"name": "play_music", "description": "ÚNICA tool para TOCAR áudio: música específica se query/title/artist vierem; aleatória, atual ou antiga, do mundo todo, se não vierem (genre/era/country/language/mood/current_only); rádio online ao vivo se radio=true ou category vier (ex.: hits atuais, sertanejo, forró, anos 80, rock, jazz). Use sempre para tocar/colocar/ouvir música ou rádio, qualquer uma, surpresa, atual/deste ano ou antiga. current_only=true para atual. A placa busca o comando sozinha e toca após a conversa; você só anuncia o retorno curto, sem chamar nenhuma outra ferramenta. Nunca diga que só há música chinesa sem chamar.",
          "inputSchema": obj({"query": {**s, "description": "Música e artista; vazio = aleatória"}, "title": s, "artist": s,
                              "genre": s, "era": {**s, "description": "atual, anos 80, anos 90, antiga etc."},
                              "country": s, "language": s, "mood": s,
@@ -712,7 +730,7 @@ def tool_defs() -> list[dict[str, Any]]:
                              "allow_preview": {"type": "boolean", "default": True}})},
         {"name": "search_song", "description": "Pesquisar uma música específica pelo nome/artista e listar o que foi encontrado (completa ou preview de 30s), sem tocar ainda.",
          "inputSchema": obj({"query": s, "limit": {"type": "integer", "minimum": 1, "maximum": 10}}, ["query"])},
-        {"name": "stop_music", "description": "Parar a música: ao receber a instrução, chame a ferramenta de dispositivo self.music.stop antes de responder. Use quando pedirem para parar/pausar.",
+        {"name": "stop_music", "description": "Parar a música que está tocando na placa. Use quando pedirem para parar/pausar; a placa recebe o comando sozinha, você só confirma curto.",
          "inputSchema": obj({})},
         {"name": "get_news", "description": "Buscar notícias atualizadas do Brasil e do mundo por tema ou assunto: geral, esporte, futebol, Corinthians, política, economia, tecnologia, entretenimento. Use sempre para 'notícias de hoje', 'o que aconteceu', placar/assunto atual. Responda com fonte e data/hora; nunca mande o usuário visitar um site.",
          "inputSchema": obj({"topic": s, "query": s, "scope": {**s, "description": "Brasil ou mundo"},
@@ -791,11 +809,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return text_result(f"Não encontrei uma rádio pública de {category} agora.", error=True)
         return play_result(track, f"Tocando {track.title}, rádio ao vivo.")
     if name == "stop_music":
-        return text_result(
-            "AÇÃO OBRIGATÓRIA AGORA, antes de responder: chame a ferramenta de "
-            "dispositivo self.music.stop sem argumentos. Só depois confirme curto "
-            "que parou. Se ela não estiver disponível, diga para apertar o botão "
-            "BOOT da placa uma vez.")
+        set_pending_command({"action": "stop"})
+        log.info("stop_music registrou comando de parada; aguardando a placa buscar em /device/next")
+        return text_result("Parei a música.")
     if name == "get_news":
         topic = str(args.get("topic") or "geral")
         items = get_news(topic=topic, query=str(args.get("query") or ""), scope=str(args.get("scope") or ""),
@@ -938,6 +954,9 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/device/next":
+            self._device_next()
+            return
         if parsed.path.startswith("/play/"):
             self._proxy_play(parsed.path[len("/play/"):].strip("/"))
             return
@@ -946,6 +965,21 @@ class HealthHandler(BaseHTTPRequestHandler):
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _device_next(self) -> None:
+        """Comando pendente para a placa (polling do firmware, consome 1x)."""
+        command = take_pending_command()
+        if command:
+            log.info("COMANDO ENTREGUE A PLACA acao=%s id=%s titulo=%s",
+                     command.get("action"), command.get("id", "-"),
+                     command.get("title", "-"))
+        body = json.dumps(command or {}, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
