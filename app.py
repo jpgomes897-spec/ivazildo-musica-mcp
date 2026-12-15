@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ivazildo MCP: música específica/aleatória + informações atuais.
+"""Ivazildo MCP: música, lembretes falados + informações atuais.
 
 Um único processo:
 - conecta de saída (outbound) ao endpoint WebSocket MCP do agente Xiaozhi;
@@ -21,21 +21,26 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.5.1"
+VERSION = "0.7.0"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -61,6 +66,10 @@ RADIO_MAX_SECONDS = int(os.getenv("RADIO_MAX_SECONDS", "1800"))
 ALLOW_PREVIEW_DEFAULT = os.getenv("ALLOW_30S_PREVIEW", "true").lower() not in {"0", "false", "no"}
 JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
 AUDIUS_APP_NAME = os.getenv("AUDIUS_APP_NAME", "IvazildoMusica")
+# Lembretes: arquivo local (Render free tem disco efemero: sobrevive enquanto
+# a instancia nao reiniciar/redeployar; o polling da placa mantem acordado).
+REMINDERS_FILE = Path(os.getenv("REMINDERS_FILE", ROOT / "reminders.json"))
+REMINDER_AUDIO_DIR = Path(os.getenv("REMINDER_AUDIO_DIR", Path(tempfile.gettempdir()) / "ivazildo-reminders"))
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(APP_NAME)
@@ -178,6 +187,99 @@ def play_track(play_id: str) -> Track | None:
         return item["track"]
 
 
+# --------------------------------------------------------------------------- letra sincronizada
+# LRCLIB (gratuito, sem chave): busca em thread separada para nao atrasar o
+# anuncio; a placa baixa as linhas uma unica vez em /lyrics/<play_id> antes
+# de comecar a tocar e o NotifyPlayer troca a linha pelo relogio do audio.
+# Sem letra sincronizada, a placa mostra so titulo/artista, como antes.
+LYRICS_REGISTRY: dict[str, dict[str, Any]] = {}
+_LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
+
+
+def parse_lrc(synced: str, limit: int = 120) -> list[list[Any]]:
+    lines: list[list[Any]] = []
+    for raw in (synced or "").splitlines():
+        m = _LRC_RE.match(raw.strip())
+        if not m:
+            continue
+        frac = (m.group(3) or "0").ljust(3, "0")[:3]
+        ms = (int(m.group(1)) * 60 + int(m.group(2))) * 1000 + int(frac)
+        text = clean_text(m.group(4), 90)
+        if text:
+            lines.append([ms, text])
+    lines.sort(key=lambda x: x[0])
+    return lines[:limit]
+
+
+def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
+    """Linhas [ms, texto] do LRCLIB; [] se nao houver (sem erro)."""
+    title, artist = clean_text(title, 100), clean_text(artist, 100)
+    if not title or not artist or norm(artist) in {"radio online ao vivo", "desconhecido"}:
+        return []
+    candidates: list[dict[str, Any]] = []
+    try:
+        data = http_json(qs("https://lrclib.net/api/get",
+                            {"artist_name": artist, "track_name": title}), timeout=8)
+        if isinstance(data, dict):
+            candidates.append(data)
+    except Exception:
+        pass
+    if not candidates or not candidates[0].get("syncedLyrics"):
+        try:
+            data = http_json(qs("https://lrclib.net/api/search",
+                                {"track_name": title, "artist_name": artist}), timeout=8)
+            if isinstance(data, list):
+                candidates.extend(x for x in data if isinstance(x, dict))
+        except Exception:
+            pass
+    best: list[list[Any]] = []
+    best_score = -1.0
+    for cand in candidates[:8]:
+        lines = parse_lrc(str(cand.get("syncedLyrics") or ""))
+        if len(lines) < 3:
+            continue
+        score = 0.0
+        if norm(str(cand.get("trackName") or "")) == norm(title):
+            score += 2
+        if norm(str(cand.get("artistName") or "")) == norm(artist):
+            score += 2
+        if score > best_score:
+            best, best_score = lines, score
+    return best
+
+
+def start_lyrics_fetch(play_id: str, track: Track) -> None:
+    with REGISTRY_LOCK:
+        LYRICS_REGISTRY[play_id] = {"lines": None, "expires": time.time() + 3600}
+        for key in [k for k, v in LYRICS_REGISTRY.items() if v["expires"] < time.time()]:
+            LYRICS_REGISTRY.pop(key, None)
+
+    def worker() -> None:
+        try:
+            lines = fetch_synced_lyrics(track.title, track.artist)
+        except Exception as exc:  # nunca derrubar o servico por letra
+            log.warning("letra falhou (%s): %s", track.label, exc)
+            lines = []
+        with REGISTRY_LOCK:
+            if play_id in LYRICS_REGISTRY:
+                LYRICS_REGISTRY[play_id]["lines"] = lines
+        log.info("LETRA %s: %s linhas sincronizadas", track.label, len(lines))
+
+    threading.Thread(target=worker, daemon=True, name="lyrics").start()
+
+
+def lyrics_for(play_id: str, wait_seconds: float = 6.0) -> list[list[Any]]:
+    """Espera a busca terminar (a placa chama 1x, antes de tocar)."""
+    deadline = time.time() + wait_seconds
+    while True:
+        with REGISTRY_LOCK:
+            item = LYRICS_REGISTRY.get(play_id)
+            lines = None if not item else item.get("lines")
+        if lines is not None or time.time() >= deadline:
+            return lines or []
+        time.sleep(0.2)
+
+
 # Comando pendente para a placa buscar sozinha (polling em /device/next).
 # Provado ao vivo (2026-12-15): o modelo anuncia a música mas nunca chama
 # self.music.play_url, mesmo com ordem imperativa e revínculo do aparelho.
@@ -202,6 +304,224 @@ def take_pending_command() -> dict[str, Any] | None:
         return None
     command.pop("expires", None)
     return command
+
+
+# --------------------------------------------------------------------------- lembretes/alarmes
+REMINDERS_LOCK = threading.Lock()
+REMINDER_MAX_DAYS = 7
+REMINDER_LATE_GRACE_SECONDS = 24 * 3600
+
+
+def _load_reminders() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(REMINDERS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_reminders(reminders: list[dict[str, Any]]) -> None:
+    try:
+        REMINDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = REMINDERS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(reminders, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(REMINDERS_FILE)
+    except Exception as exc:  # noqa: BLE001 - lembrete em memoria ainda vale nesta instancia
+        log.warning("nao consegui salvar lembretes em %s: %s", REMINDERS_FILE, exc)
+
+
+def _pending_reminders(reminders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted((r for r in reminders if r.get("status") == "pending"),
+                  key=lambda r: float(r.get("due_at") or 0))
+
+
+def _fmt_reminder_when(due_at: float, now_ts: float | None = None) -> str:
+    due = datetime.fromtimestamp(due_at, TZ)
+    today = datetime.fromtimestamp(now_ts or time.time(), TZ).date()
+    if due.date() == today:
+        return f"hoje às {due.strftime('%H:%M')}"
+    if due.date() == today + timedelta(days=1):
+        return f"amanhã às {due.strftime('%H:%M')}"
+    return due.strftime("%d/%m às %H:%M")
+
+
+def _beep_wav(path: Path) -> Path:
+    """Bipe triplo gerado localmente (fallback se o TTS falhar)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rate = 24000
+    frames = bytearray()
+    for beep in range(3):
+        for i in range(int(rate * 0.35)):
+            fade = min(1.0, i / 800, (rate * 0.35 - i) / 800)
+            sample = int(12000 * fade * math.sin(2 * math.pi * 880 * i / rate))
+            frames += struct.pack("<h", sample)
+        frames += b"\x00\x00" * int(rate * 0.18)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(bytes(frames))
+    return path
+
+
+def synthesize_reminder_audio(reminder: dict[str, Any]) -> str:
+    """Voz em portugues do lembrete; bipe se o TTS falhar.
+
+    Endpoint publico do Google Tradutor (o mesmo que a lib gTTS usa), chamado
+    direto com timeout curto: a lib gTTS faz retries longos em 429 e travaria
+    a resposta da tool. Sem dependencia nova no requirements.
+    """
+    REMINDER_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    text = str(reminder.get("text") or "lembrete")
+    spoken = f"Lembrete! {text}. Repito: {text}."
+    mp3_path = REMINDER_AUDIO_DIR / f"reminder-{reminder['id']}.mp3"
+    try:
+        chunks, current = [], ""
+        for word in spoken.split():
+            if len(current) + len(word) + 1 > 160 and current:
+                chunks.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        if current:
+            chunks.append(current)
+        audio = b""
+        for chunk in chunks:
+            url = ("https://translate.google.com/translate_tts?ie=UTF-8&tl=pt-BR&client=tw-ob&q="
+                   + urllib.parse.quote(chunk))
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                audio += resp.read()
+        if len(audio) < 1000 or not audio.startswith(b"\xff"):
+            raise RuntimeError("audio TTS invalido")
+        mp3_path.write_bytes(audio)
+        return str(mp3_path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("TTS do lembrete falhou (%s); usando bipe", exc)
+        return str(_beep_wav(REMINDER_AUDIO_DIR / f"reminder-{reminder['id']}.wav"))
+
+def parse_reminder_due(args: dict[str, Any], now_ts: float | None = None) -> float:
+    now_ts = now_ts or time.time()
+    minutes = args.get("minutes", args.get("in_minutes", args.get("delay_minutes")))
+    if minutes not in (None, ""):
+        try:
+            value = float(str(minutes).replace(",", "."))
+        except ValueError:
+            raise ValueError("não entendi em quantos minutos")
+        if value <= 0:
+            raise ValueError("o lembrete precisa ser para daqui a pelo menos 1 minuto")
+        if value > REMINDER_MAX_DAYS * 24 * 60:
+            raise ValueError(f"só consigo guardar lembrete de até {REMINDER_MAX_DAYS} dias")
+        return now_ts + value * 60
+    raw_time = str(args.get("time") or args.get("at_time") or args.get("horario") or "").strip()
+    match = re.fullmatch(r"(\d{1,2})[:h](\d{2})?", raw_time)
+    if not match:
+        raise ValueError("me diga daqui a quantos minutos ou o horário, por exemplo 18:30")
+    hour, minute = int(match.group(1)), int(match.group(2) or 0)
+    if hour > 23 or minute > 59:
+        raise ValueError("horário inválido")
+    now = datetime.fromtimestamp(now_ts, TZ)
+    due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    tomorrow = bool(args.get("tomorrow")) or norm(str(args.get("day") or "")) in {"amanha", "tomorrow"}
+    if tomorrow:
+        due += timedelta(days=1)
+    elif due.timestamp() <= now_ts:
+        due += timedelta(days=1)  # horario que ja passou hoje = amanha
+    return due.timestamp()
+
+
+def set_reminder(args: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    now_ts = now_ts or time.time()
+    text = clean_text(str(args.get("text") or args.get("message") or ""), 200).strip(" .")
+    if not text:
+        return text_result("Me diga o que eu devo te lembrar.", error=True)
+    try:
+        due_at = parse_reminder_due(args, now_ts)
+    except ValueError as exc:
+        return text_result(f"Não consegui marcar: {exc}.", error=True)
+    reminder = {"id": uuid.uuid4().hex[:8], "text": text, "due_at": due_at,
+                "created_at": now_ts, "status": "pending", "audio_path": ""}
+    reminder["audio_path"] = synthesize_reminder_audio(reminder)
+    with REMINDERS_LOCK:
+        reminders = [r for r in _load_reminders()
+                     if r.get("status") == "pending" or float(r.get("due_at") or 0) > now_ts - 86400]
+        reminders.append(reminder)
+        _save_reminders(reminders)
+    when = _fmt_reminder_when(due_at, now_ts)
+    log.info("lembrete marcado id=%s para %s texto=%s", reminder["id"], when, text)
+    return text_result(
+        f"Pronto, vou te lembrar {when}: {text}. "
+        "Se o serviço reiniciar antes, o lembrete pode se perder.",
+        {"reminder": {k: reminder[k] for k in ("id", "text", "due_at")}})
+
+
+def list_reminders(now_ts: float | None = None) -> dict[str, Any]:
+    now_ts = now_ts or time.time()
+    with REMINDERS_LOCK:
+        pending = _pending_reminders(_load_reminders())
+    if not pending:
+        return text_result("Você não tem nenhum lembrete marcado.", {"reminders": []})
+    lines = ["Seus lembretes:"]
+    for r in pending:
+        lines.append(f"- {_fmt_reminder_when(float(r['due_at']), now_ts)}: {r['text']} (código {r['id']})")
+    return text_result("\n".join(lines),
+                       {"reminders": [{k: r.get(k) for k in ("id", "text", "due_at")} for r in pending]})
+
+
+def cancel_reminder(args: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
+    now_ts = now_ts or time.time()
+    wanted_id = str(args.get("id") or "").strip()
+    wanted_text = norm(str(args.get("text") or args.get("query") or ""))
+    with REMINDERS_LOCK:
+        reminders = _load_reminders()
+        pending = _pending_reminders(reminders)
+        if not pending:
+            return text_result("Você não tem nenhum lembrete para cancelar.")
+        if wanted_id:
+            matches = [r for r in pending if r.get("id") == wanted_id]
+        elif wanted_text:
+            matches = [r for r in pending if wanted_text in norm(str(r.get("text") or ""))]
+        else:
+            matches = pending[:1]  # sem especificar: cancela o proximo
+        if not matches:
+            return text_result("Não achei esse lembrete. Peça para eu listar os lembretes.")
+        if len(matches) > 1:
+            options = "; ".join(f"{r['text']} ({_fmt_reminder_when(float(r['due_at']), now_ts)}, código {r['id']})"
+                                 for r in matches)
+            return text_result(f"Achei mais de um lembrete parecido: {options}. Qual deles eu cancelo?")
+        target = matches[0]
+        for r in reminders:
+            if r.get("id") == target.get("id"):
+                r["status"] = "cancelled"
+        _save_reminders(reminders)
+    log.info("lembrete cancelado id=%s texto=%s", target.get("id"), target.get("text"))
+    return text_result(f"Cancelei o lembrete: {target.get('text')}.")
+
+
+def take_due_reminder_command(now_ts: float | None = None) -> dict[str, Any] | None:
+    """Lembrete vencido vira comando de audio falado para a placa (1x)."""
+    now_ts = now_ts or time.time()
+    with REMINDERS_LOCK:
+        reminders = _load_reminders()
+        due = [r for r in _pending_reminders(reminders) if float(r.get("due_at") or 0) <= now_ts]
+        if not due:
+            return None
+        reminder = due[0]
+        reminder["status"] = "delivered" if now_ts - float(reminder["due_at"]) <= REMINDER_LATE_GRACE_SECONDS else "expired"
+        _save_reminders(reminders)
+        if reminder["status"] == "expired":
+            log.warning("lembrete expirado sem entrega id=%s texto=%s", reminder.get("id"), reminder.get("text"))
+            return None
+    audio_path = str(reminder.get("audio_path") or "")
+    if not audio_path or not Path(audio_path).exists():
+        audio_path = synthesize_reminder_audio(reminder)
+    track = Track(title=f"Lembrete: {reminder.get('text')}", artist="", url=audio_path,
+                  source="Lembrete falado", mime_type="audio/mpeg" if audio_path.endswith(".mp3") else "audio/wav")
+    play_id = register_play(track)
+    log.info("LEMBRETE VENCIDO entregue a placa id=%s texto=%s", reminder.get("id"), reminder.get("text"))
+    return {"action": "play", "id": play_id, "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
+            "title": clean_text(track.title, 60), "format": "opus"}
+
 
 
 def track_format(track: Track) -> str:
@@ -648,10 +968,12 @@ def play_result(track: Track, spoken: str) -> dict[str, Any]:
     """
     register_track(track)
     play_id = register_play(track)
+    start_lyrics_fetch(play_id, track)
     set_pending_command({
         "action": "play",
         "id": play_id,
         "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
+        "lyrics_url": f"{PUBLIC_BASE_URL}/lyrics/{play_id}",
         "title": clean_text(track.label, 60),
         "format": track_format(track),
     })
@@ -853,6 +1175,15 @@ def tool_defs() -> list[dict[str, Any]]:
          "inputSchema": obj({"currencies": {"type": "array", "items": s, "description": "Ex.: USD, EUR, BTC"}})},
         {"name": "get_weather", "description": "Clima atual e previsão de hoje para uma cidade. Use para perguntas de tempo/temperatura/chuva.",
          "inputSchema": obj({"city": s}, ["city"])},
+        {"name": "set_reminder", "description": "Marcar lembrete/alarme falado na placa. Use sempre que pedirem 'me lembra', 'me avisa', 'despertador/alarme para'. Passe text = o que lembrar (curto, sem 'me lembra de'), e minutes = daqui a quantos minutos OU time = horário HH:MM (tomorrow=true se for amanhã). A placa fala o lembrete na hora; você só confirma curto o retorno, incluindo o aviso de que pode se perder se o serviço reiniciar.",
+         "inputSchema": obj({"text": {**s, "description": "O que lembrar, ex.: tirar a roupa da máquina"},
+                             "minutes": {"type": "number", "description": "Daqui a quantos minutos"},
+                             "time": {**s, "description": "Horário HH:MM, ex.: 18:30"},
+                             "tomorrow": {"type": "boolean", "description": "true se o horário é amanhã"}}, ["text"])},
+        {"name": "list_reminders", "description": "Listar os lembretes/alarmes marcados e ainda pendentes. Use para 'quais lembretes eu tenho', 'o que você vai me lembrar'.",
+         "inputSchema": obj({})},
+        {"name": "cancel_reminder", "description": "Cancelar um lembrete marcado, pelo texto (ex.: roupa da máquina) ou pelo código. Sem texto/código, cancela o próximo. Use para 'cancela o lembrete', 'não precisa mais lembrar'.",
+         "inputSchema": obj({"text": s, "id": s})},
         {"name": "get_current_datetime", "description": "Data e hora atuais no Brasil. Use para hoje, agora, dia da semana e qualquer referência à data atual.",
          "inputSchema": obj({})},
     ]
@@ -953,6 +1284,12 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return text_result(exchange_rates([str(c) for c in currencies]))
     if name == "get_weather":
         return text_result(weather(str(args.get("city") or "")))
+    if name == "set_reminder":
+        return set_reminder(args)
+    if name == "list_reminders":
+        return list_reminders()
+    if name == "cancel_reminder":
+        return cancel_reminder(args)
     if name == "get_current_datetime":
         weekdays = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
         d = now_local()
@@ -1034,7 +1371,7 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "protocolVersion": params.get("protocolVersion") or "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": False, "listChanged": False}},
                 "serverInfo": {"name": APP_NAME, "version": VERSION},
-                "instructions": "Música específica/aleatória legal, rádio pública, notícias atuais, cotações, clima e busca atual para o agente Ivazildo.",
+                "instructions": "Música específica/aleatória legal, rádio pública, lembretes/alarmes falados, notícias atuais, cotações, clima e busca atual para o agente Ivazildo.",
             }
         elif method == "ping":
             result = {}
@@ -1084,11 +1421,15 @@ class HealthHandler(BaseHTTPRequestHandler):
         if parsed.path == "/device/next":
             self._device_next()
             return
+        if parsed.path.startswith("/lyrics/"):
+            self._lyrics(parsed.path[len("/lyrics/"):].strip("/"))
+            return
         if parsed.path.startswith("/play/"):
             self._proxy_play(parsed.path[len("/play/"):].strip("/"))
             return
         body = json.dumps({"service": APP_NAME, "version": VERSION, "xiaozhi_connected": STATE["connected"],
-                           "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
+                            "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
+                           "reminders_pending": len(_pending_reminders(_load_reminders())),
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1098,12 +1439,24 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def _device_next(self) -> None:
         """Comando pendente para a placa (polling do firmware, consome 1x)."""
-        command = take_pending_command()
+        command = take_pending_command() or take_due_reminder_command()
         if command:
             log.info("COMANDO ENTREGUE A PLACA acao=%s id=%s titulo=%s",
                      command.get("action"), command.get("id", "-"),
                      command.get("title", "-"))
         body = json.dumps(command or {}, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _lyrics(self, play_id: str) -> None:
+        """Linhas sincronizadas [ms, texto]; [] quando nao ha letra."""
+        lines = lyrics_for(play_id)
+        log.info("PLACA PEDIU LETRA /lyrics/%s linhas=%s", play_id, len(lines))
+        body = json.dumps({"lines": lines}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
