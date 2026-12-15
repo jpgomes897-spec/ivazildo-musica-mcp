@@ -46,7 +46,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 USER_AGENT = f"{APP_NAME}/{VERSION} (personal Xiaozhi MCP; contact via GitHub repo)"
 TZ = ZoneInfo(os.getenv("TIMEZONE", "America/Sao_Paulo"))
 ROOT = Path(__file__).resolve().parent
@@ -465,16 +465,34 @@ def radio_browser_search(category: str) -> Track | None:
 
 
 def play_result(track: Track, spoken: str) -> dict[str, Any]:
+    """Resultado mínimo no formato comunitário Xiaozhi.
+
+    A nuvem oficial limita o retorno da tool a cerca de 1024 bytes. Não incluir
+    structuredContent nem metadados duplicados: isso pode fazer o ResourceLink
+    ser truncado/descartado antes de a nuvem chamar resources/read.
+    """
     register_track(track)
-    return {
-        "content": [
-            {"type": "text", "text": spoken},
-            {"type": "resource_link", "uri": "resource://read_from_http",
-             "name": track.label[:120], "description": track.url, "mimeType": track.mime_type},
-        ],
-        "structuredContent": {"track": track.public(), "spoken": spoken},
-        "isError": False,
-    }
+    # Texto e nome são os únicos campos sacrificáveis; a URL precisa ir inteira.
+    spoken = clean_text(spoken, 180)
+    name = clean_text(track.label, 80)
+    while True:
+        result = {
+            "content": [
+                {"type": "text", "text": spoken},
+                {"type": "resource_link", "uri": "resource://read_from_http",
+                 "name": name, "description": track.url, "mimeType": track.mime_type},
+            ],
+            "isError": False,
+        }
+        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) <= 950:
+            return result
+        if len(spoken) > 24:
+            spoken = spoken[:max(24, len(spoken) // 2)].rstrip() + "…"
+        elif len(name) > 12:
+            name = name[:max(12, len(name) // 2)].rstrip() + "…"
+        else:
+            # URL excepcionalmente longa: devolve o mínimo possível, sem truncá-la.
+            return result
 
 
 def text_result(text: str, structured: dict[str, Any] | None = None, error: bool = False) -> dict[str, Any]:
@@ -648,6 +666,11 @@ def tool_defs() -> list[dict[str, Any]]:
         return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
     s = {"type": "string"}
     return [
+        {"name": "play_music", "description": "TOCAR música: específica se query/title/artist vierem; aleatória/atual/antiga se não vierem. Use sempre para tocar/colocar/ouvir música, qualquer uma, surpresa, gênero, década, país, idioma ou clima. current_only=true para atual/deste ano. Retorna áudio para a placa; nunca diga que só há música chinesa sem chamar.",
+         "inputSchema": obj({"query": {**s, "description": "Música e artista; vazio = aleatória"}, "title": s, "artist": s,
+                             "genre": s, "era": s, "country": s, "language": s, "mood": s,
+                             "current_only": {"type": "boolean"},
+                             "allow_preview": {"type": "boolean", "default": True}})},
         {"name": "play_song", "description": "TOCAR música específica pelo nome e/ou artista, de qualquer país e época, antiga ou atual. Use sempre que o usuário pedir 'toca', 'coloca' ou 'quero ouvir' uma música/artista. Procura primeiro áudio completo legal (arquivos próprios, Audius, Jamendo, Internet Archive); se só houver preview oficial de 30 segundos, avisa claramente. Nunca diga que não pode tocar sem chamar esta tool.",
          "inputSchema": obj({"query": {**s, "description": "Nome da música e artista, ex.: Evidências Chitãozinho e Xororó"},
                              "title": s, "artist": s,
@@ -677,8 +700,16 @@ def tool_defs() -> list[dict[str, Any]]:
 
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     STATE["tools_calls"] += 1
-    if name == "play_song":
+    if name in {"play_music", "play_song"}:
         query = str(args.get("query") or f"{args.get('title','')} {args.get('artist','')}").strip()
+        if name == "play_music" and not query:
+            track = random_track(genre=str(args.get("genre") or ""), era=str(args.get("era") or ""),
+                                 country=str(args.get("country") or ""), language=str(args.get("language") or ""),
+                                 mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
+            if not track:
+                return text_result("Não consegui achar uma música aleatória agora. Tente um gênero, por exemplo sertanejo ou rock clássico.", error=True)
+            kind = "preview oficial de 30 segundos" if track.preview else "música completa"
+            return play_result(track, f"Tocando {track.label}, {kind}.")
         allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
         tracks = search_all(query, str(args.get("title") or ""), str(args.get("artist") or ""),
                             limit=8, allow_preview=allow_preview)
@@ -686,10 +717,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
         track = tracks[0]
         if track.preview:
-            spoken = (f"Encontrei {track.label}, mas nos catálogos legais só tenho o preview oficial de 30 segundos. "
-                      f"Vou tocar esse trecho agora. Fonte: {track.source}.")
+            spoken = f"Tocando preview oficial de 30 segundos de {track.label}."
         else:
-            spoken = f"Tocando {track.label}. Fonte: {track.source}."
+            spoken = f"Tocando {track.label}."
         return play_result(track, spoken)
     if name == "search_song":
         query = str(args.get("query") or "")
@@ -708,7 +738,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not track:
             return text_result("Não consegui achar uma música aleatória agora. Tente pedir um gênero, por exemplo sertanejo, rock clássico ou hits atuais.", error=True)
         kind = "preview oficial de 30 segundos" if track.preview else "música completa"
-        return play_result(track, f"Escolhi {track.label}, {kind}. Fonte: {track.source}.")
+        return play_result(track, f"Tocando {track.label}, {kind}.")
     if name == "play_radio":
         category = str(args.get("category") or "hits atuais")
         found = RADIOS.get(norm(category))
@@ -723,7 +753,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 track.extra["radio"] = True
         if not track:
             return text_result(f"Não encontrei uma rádio pública de {category} agora.", error=True)
-        return play_result(track, f"Tocando {track.title}, rádio ao vivo de {category}. É a programação da emissora neste momento, não uma música específica.")
+        return play_result(track, f"Tocando {track.title}, rádio ao vivo.")
     if name == "stop_music":
         return text_result("Para parar a música, aperte o botão BOOT da placa uma vez. Se continuar, aperte RESET uma vez.")
     if name == "get_news":
