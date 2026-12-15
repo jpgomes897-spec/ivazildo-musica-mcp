@@ -46,7 +46,10 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.2.2"
+VERSION = "0.3.0"
+# URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
+# modelo só precisa copiar uma URL curta para a tool self.music.play_url.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
 USER_AGENT = f"{APP_NAME}/{VERSION} (personal Xiaozhi MCP; contact via GitHub repo)"
 TZ = ZoneInfo(os.getenv("TIMEZONE", "America/Sao_Paulo"))
 ROOT = Path(__file__).resolve().parent
@@ -147,6 +150,38 @@ def registered_track(url: str) -> Track | None:
             return None
         item["expires"] = time.time() + 1800
         return item["track"]
+
+
+# IDs curtos para a placa baixar o áudio via /play/<id> (proxy deste serviço).
+# A nuvem oficial não busca ResourceLink; quem toca é o firmware customizado
+# com a tool de dispositivo self.music.play_url.
+PLAY_REGISTRY: dict[str, dict[str, Any]] = {}
+
+
+def register_play(track: Track) -> str:
+    play_id = hashlib.sha256(track.url.encode()).hexdigest()[:12]
+    with REGISTRY_LOCK:
+        PLAY_REGISTRY[play_id] = {"track": track, "expires": time.time() + 3600}
+        for key in [k for k, v in PLAY_REGISTRY.items() if v["expires"] < time.time()]:
+            PLAY_REGISTRY.pop(key, None)
+    return play_id
+
+
+def play_track(play_id: str) -> Track | None:
+    with REGISTRY_LOCK:
+        item = PLAY_REGISTRY.get(play_id)
+        if not item or item["expires"] < time.time():
+            return None
+        item["expires"] = time.time() + 3600
+        return item["track"]
+
+
+def track_format(track: Track) -> str:
+    mime = (track.mime_type or "").lower()
+    url = track.url.lower()
+    if "aac" in mime or url.endswith((".aac", ".m4a")) or ".aac" in url:
+        return "aac"
+    return "mp3"
 
 
 def score_track(track: Track, query: str, title: str = "", artist: str = "") -> float:
@@ -465,35 +500,25 @@ def radio_browser_search(category: str) -> Track | None:
 
 
 def play_result(track: Track, spoken: str) -> dict[str, Any]:
-    """Resultado mínimo no formato comunitário Xiaozhi.
+    """Instrui o modelo a tocar na placa via tool de dispositivo.
 
-    A nuvem oficial limita o retorno da tool a cerca de 1024 bytes. Não incluir
-    structuredContent nem metadados duplicados: isso pode fazer o ResourceLink
-    ser truncado/descartado antes de a nuvem chamar resources/read.
+    Provado ao vivo (2026-12-15): a nuvem oficial xiaozhi.me nunca chama
+    resources/read para MCP customizado, então ResourceLink não toca nada.
+    Quem toca é o firmware customizado (self.music.play_url), baixando o
+    áudio do proxy /play/<id> deste serviço. URL curta = o modelo copia
+    sem manglar; retorno bem abaixo do limite de ~1024 bytes da nuvem.
     """
     register_track(track)
-    # Texto e nome são os únicos campos sacrificáveis; a URL precisa ir inteira.
-    spoken = clean_text(spoken, 180)
-    name = clean_text(track.label, 80)
-    while True:
-        result = {
-            "content": [
-                {"type": "text", "text": spoken},
-                {"type": "resource_link", "uri": "resource://read_from_http",
-                 "name": name, "description": track.url, "mimeType": track.mime_type},
-            ],
-            "isError": False,
-        }
-        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) <= 950:
-            return result
-        if len(spoken) > 24:
-            spoken = spoken[:max(24, len(spoken) // 2)].rstrip() + "…"
-        elif len(name) > 12:
-            name = name[:max(12, len(name) // 2)].rstrip() + "…"
-        else:
-            # URL excepcionalmente longa: devolve o mínimo possível, sem truncá-la.
-            return result
-
+    play_id = register_play(track)
+    url = f"{PUBLIC_BASE_URL}/play/{play_id}"
+    title = clean_text(track.label, 80)
+    text = (
+        f"{clean_text(spoken, 160)} Para tocar de verdade no alto-falante da placa, "
+        f"chame agora a ferramenta self.music.play_url com url=\"{url}\", "
+        f"title=\"{title}\" e format=\"{track_format(track)}\". "
+        "Depois confirme em uma frase curta que a música vai tocar."
+    )
+    return {"content": [{"type": "text", "text": text}], "isError": False}
 
 def text_result(text: str, structured: dict[str, Any] | None = None, error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}],
@@ -897,6 +922,10 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- transporte
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/play/"):
+            self._proxy_play(parsed.path[len("/play/"):].strip("/"))
+            return
         body = json.dumps({"service": APP_NAME, "version": VERSION, "xiaozhi_connected": STATE["connected"],
                            "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
                            "time": fmt_dt()}, ensure_ascii=False).encode()
@@ -905,6 +934,42 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _proxy_play(self, play_id: str) -> None:
+        """Proxy de áudio para a placa: só IDs registrados por uma tool.
+
+        Evita URL assinada/longas no firmware, normaliza HTTPS e content-type.
+        Rádio ao vivo é stream infinito: copia até a placa desconectar.
+        """
+        track = play_track(play_id)
+        if not track:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"play id expirado; peca a musica de novo")
+            return
+        log.info("proxy /play/%s -> %s (%s)", play_id, track.label, track.source)
+        req = urllib.request.Request(track.url, headers={"User-Agent": USER_AGENT,
+                                                           "Accept": "audio/*"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=15)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("proxy falhou para %s: %s", track.label, exc)
+            self.send_response(502)
+            self.end_headers()
+            return
+        with resp:
+            self.send_response(200)
+            self.send_header("Content-Type", track.mime_type or "audio/mpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = resp.read(16384)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                log.info("placa desconectou do /play/%s", play_id)
 
     def log_message(self, *args):  # silencia access log
         pass
