@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""Ivazildo MCP: música específica/aleatória + informações atuais.
+
+Um único processo:
+- conecta de saída (outbound) ao endpoint WebSocket MCP do agente Xiaozhi;
+- expõe tools MCP por JSON-RPC (initialize/tools/list/tools/call/resources/read);
+- mantém uma página HTTP simples em PORT para o Render reconhecer o web service.
+
+Sem extração de YouTube/Spotify. Fontes de música:
+Audius e Jamendo (catálogos de artistas independentes), Internet Archive
+(coleções abertas/licenciadas), arquivos próprios em ./music e, como fallback
+explicitamente rotulado, preview oficial de 30s da Deezer.
+Rádio pública é apenas complemento.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import concurrent.futures
+import hashlib
+import html
+import json
+import logging
+import os
+import random
+import re
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+try:
+    import websockets
+except ImportError:  # permite testes/import sem a dependência instalada
+    websockets = None  # type: ignore
+
+APP_NAME = "IvazildoMusicaMCP"
+VERSION = "0.2.0"
+USER_AGENT = f"{APP_NAME}/{VERSION} (personal Xiaozhi MCP; contact via GitHub repo)"
+TZ = ZoneInfo(os.getenv("TIMEZONE", "America/Sao_Paulo"))
+ROOT = Path(__file__).resolve().parent
+MUSIC_DIR = Path(os.getenv("OWN_MUSIC_DIR", ROOT / "music"))
+PAGE_SIZE = 102_400  # 100 KiB, página usada pelo protocolo de áudio do Xiaozhi
+RADIO_MAX_SECONDS = int(os.getenv("RADIO_MAX_SECONDS", "1800"))
+ALLOW_PREVIEW_DEFAULT = os.getenv("ALLOW_30S_PREVIEW", "true").lower() not in {"0", "false", "no"}
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
+AUDIUS_APP_NAME = os.getenv("AUDIUS_APP_NAME", "IvazildoMusica")
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger(APP_NAME)
+STATE: dict[str, Any] = {"connected": False, "last_connect": None, "last_error": None, "tools_calls": 0}
+
+
+def now_local() -> datetime:
+    return datetime.now(TZ)
+
+
+def fmt_dt(dt: datetime | None = None) -> str:
+    dt = dt or now_local()
+    return dt.astimezone(TZ).strftime("%d/%m/%Y às %H:%M")
+
+
+def norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def clean_text(text: str, limit: int = 500) -> str:
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit].rstrip() + ("…" if len(text) > limit else "")
+
+
+def http_get(url: str, *, timeout: int = 15, headers: dict[str, str] | None = None) -> tuple[bytes, str, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), resp.headers.get_content_type() or "", resp.url
+
+
+def http_json(url: str, *, timeout: int = 15) -> Any:
+    data, _, _ = http_get(url, timeout=timeout, headers={"Accept": "application/json"})
+    return json.loads(data.decode("utf-8", "replace"))
+
+
+def qs(base: str, params: dict[str, Any]) -> str:
+    clean = {k: v for k, v in params.items() if v not in (None, "", [])}
+    return base + ("&" if "?" in base else "?") + urllib.parse.urlencode(clean, doseq=True)
+
+
+# --------------------------------------------------------------------------- música
+@dataclass
+class Track:
+    title: str
+    artist: str
+    url: str
+    source: str
+    mime_type: str = "audio/mpeg"
+    duration: int | None = None
+    year: int | None = None
+    genre: str = ""
+    license: str = ""
+    page_url: str = ""
+    preview: bool = False
+    score: float = 0.0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def label(self) -> str:
+        return f"{self.title} — {self.artist}" if self.artist else self.title
+
+    def public(self) -> dict[str, Any]:
+        d = asdict(self)
+        d.pop("url", None)  # não despejar URL assinada/longas no contexto do modelo
+        d["full_track"] = not self.preview
+        return d
+
+
+# Registro anti-SSRF: resources/read só lê URL que uma tool acabou de gerar.
+REGISTRY: dict[str, dict[str, Any]] = {}
+REGISTRY_LOCK = threading.Lock()
+
+
+def register_track(track: Track) -> None:
+    with REGISTRY_LOCK:
+        REGISTRY[track.url] = {"track": track, "expires": time.time() + 1800}
+        # limpeza oportunista
+        for key in [k for k, v in REGISTRY.items() if v["expires"] < time.time()]:
+            REGISTRY.pop(key, None)
+
+
+def registered_track(url: str) -> Track | None:
+    with REGISTRY_LOCK:
+        item = REGISTRY.get(url)
+        if not item or item["expires"] < time.time():
+            return None
+        item["expires"] = time.time() + 1800
+        return item["track"]
+
+
+def score_track(track: Track, query: str, title: str = "", artist: str = "") -> float:
+    q, t, a = norm(query), norm(track.title), norm(track.artist)
+    wanted_title, wanted_artist = norm(title), norm(artist)
+    score = 0.0
+    if wanted_title and t == wanted_title:
+        score += 80
+    elif wanted_title and wanted_title in t:
+        score += 45
+    if wanted_artist and a == wanted_artist:
+        score += 60
+    elif wanted_artist and wanted_artist in a:
+        score += 35
+    if q:
+        if q == f"{t} {a}" or q == f"{a} {t}":
+            score += 100
+        if t and t in q:
+            score += 55
+        if a and a in q:
+            score += 40
+        q_words = set(q.split())
+        score += 8 * len(q_words & set(t.split()))
+        score += 6 * len(q_words & set(a.split()))
+    if any(w in t for w in ("cover", "karaoke", "guia", "instrumental", "tribute")) and not any(
+            w in q for w in ("cover", "karaoke", "instrumental")):
+        score -= 35
+    if not track.preview:
+        score += 25
+    if track.source == "Arquivos próprios":
+        score += 15
+    return score
+
+
+def own_music(query: str = "") -> list[Track]:
+    tracks: list[Track] = []
+    if not MUSIC_DIR.exists():
+        return tracks
+    exts = {".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".opus": "audio/opus", ".m4a": "audio/mp4", ".wav": "audio/wav"}
+    for path in sorted(MUSIC_DIR.rglob("*")):
+        if path.is_file() and path.suffix.lower() in exts:
+            stem = path.stem.replace("_", " ").strip()
+            artist, title = ("", stem)
+            if " - " in stem:
+                artist, title = [x.strip() for x in stem.split(" - ", 1)]
+            rel = path.relative_to(MUSIC_DIR).as_posix()
+            tracks.append(Track(title=title, artist=artist, url="own://" + urllib.parse.quote(rel),
+                                source="Arquivos próprios", mime_type=exts[path.suffix.lower()],
+                                license="arquivo do usuário"))
+    if query:
+        tracks = [t for t in tracks if score_track(t, query) > 25]
+    return tracks
+
+
+def audius_search(query: str, limit: int = 8) -> list[Track]:
+    url = qs("https://api.audius.co/v1/tracks/search", {"query": query, "limit": limit, "app_name": AUDIUS_APP_NAME})
+    data = http_json(url)
+    out = []
+    for item in data.get("data", []):
+        tid = item.get("id")
+        if not tid:
+            continue
+        year = None
+        if item.get("release_date"):
+            try:
+                year = int(str(item["release_date"])[:4])
+            except ValueError:
+                pass
+        out.append(Track(
+            title=item.get("title") or "Sem título",
+            artist=(item.get("user") or {}).get("name") or "",
+            url=qs(f"https://api.audius.co/v1/tracks/{tid}/stream", {"app_name": AUDIUS_APP_NAME}),
+            source="Audius", duration=item.get("duration"), year=year,
+            genre=item.get("genre") or "", license="catálogo Audius (artista independente)",
+            page_url="https://audius.co" + item.get("permalink", "") if item.get("permalink") else "",
+        ))
+    return out
+
+
+def audius_trending(genre: str = "", limit: int = 25) -> list[Track]:
+    params: dict[str, Any] = {"limit": limit, "app_name": AUDIUS_APP_NAME, "time": "week"}
+    if genre:
+        params["genre"] = genre
+    data = http_json(qs("https://api.audius.co/v1/tracks/trending", params))
+    out = []
+    for item in data.get("data", []):
+        if item.get("id"):
+            out.append(Track(title=item.get("title") or "Sem título",
+                             artist=(item.get("user") or {}).get("name") or "",
+                             url=qs(f"https://api.audius.co/v1/tracks/{item['id']}/stream", {"app_name": AUDIUS_APP_NAME}),
+                             source="Audius (em alta)", duration=item.get("duration"),
+                             genre=item.get("genre") or "", license="catálogo Audius"))
+    return out
+
+
+def jamendo_search(query: str = "", tags: str = "", limit: int = 8, order: str = "relevance") -> list[Track]:
+    if not JAMENDO_CLIENT_ID:
+        return []
+    params = {"client_id": JAMENDO_CLIENT_ID, "format": "json", "limit": limit,
+              "audioformat": "mp31", "order": order, "include": "musicinfo"}
+    if query:
+        params["search"] = query
+    if tags:
+        params["tags"] = tags
+    data = http_json(qs("https://api.jamendo.com/v3.0/tracks/", params))
+    out = []
+    for item in data.get("results", []):
+        if not item.get("audio"):
+            continue
+        info = item.get("musicinfo") or {}
+        out.append(Track(title=item.get("name") or "Sem título", artist=item.get("artist_name") or "",
+                         url=item["audio"], source="Jamendo", duration=item.get("duration"),
+                         year=int(str(item.get("releasedate", ""))[:4]) if str(item.get("releasedate", ""))[:4].isdigit() else None,
+                         genre=", ".join((info.get("tags") or {}).get("genres", [])[:3]),
+                         license=item.get("license_ccurl") or "licença Jamendo/CC da faixa",
+                         page_url=item.get("shareurl") or ""))
+    return out
+
+
+IA_COLLECTIONS = "collection:(etree OR netlabels OR audio_music OR georgeblood OR 78rpm)"
+
+
+def archive_search(query: str, limit: int = 5) -> list[Track]:
+    # Busca restrita a coleções abertas/licenciadas; não é um atalho para uploads piratas quaisquer.
+    safe = re.sub(r"[^\w\sÀ-ÿ'-]", " ", query).strip()
+    if not safe:
+        return []
+    q = f'({safe}) AND mediatype:audio AND {IA_COLLECTIONS}'
+    url = qs("https://archive.org/advancedsearch.php", {
+        "q": q, "fl[]": ["identifier", "title", "creator", "date", "licenseurl", "collection"],
+        "rows": limit, "page": 1, "output": "json", "sort[]": "downloads desc"})
+    docs = http_json(url).get("response", {}).get("docs", [])
+    out: list[Track] = []
+    for doc in docs[:limit]:
+        ident = doc.get("identifier")
+        if not ident:
+            continue
+        try:
+            meta = http_json(f"https://archive.org/metadata/{urllib.parse.quote(ident)}", timeout=12)
+        except Exception:
+            continue
+        files = [f for f in meta.get("files", []) if str(f.get("name", "")).lower().endswith((".mp3", ".ogg"))]
+        if not files:
+            continue
+        # prefere MP3 menor/compatível; evita arquivos gigantes quando há alternativa
+        files.sort(key=lambda f: (0 if f["name"].lower().endswith(".mp3") else 1, int(f.get("size") or 10**12)))
+        f = files[0]
+        creator = doc.get("creator") or ""
+        if isinstance(creator, list):
+            creator = ", ".join(creator)
+        year = int(str(doc.get("date", ""))[:4]) if str(doc.get("date", ""))[:4].isdigit() else None
+        out.append(Track(
+            title=clean_text(f.get("title") or doc.get("title") or ident, 120),
+            artist=clean_text(str(creator), 100),
+            url=f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(f['name'])}",
+            source="Internet Archive", mime_type="audio/mpeg" if f["name"].lower().endswith(".mp3") else "audio/ogg",
+            duration=int(float(f["length"])) if str(f.get("length", "")).replace(".", "", 1).isdigit() else None,
+            year=year, license=doc.get("licenseurl") or "coleção aberta do Internet Archive",
+            page_url=f"https://archive.org/details/{ident}"))
+    return out
+
+
+def deezer_preview_search(query: str, limit: int = 5) -> list[Track]:
+    data = http_json(qs("https://api.deezer.com/search", {"q": query, "limit": limit}))
+    out = []
+    for item in data.get("data", []):
+        if not item.get("preview"):
+            continue
+        out.append(Track(title=item.get("title") or "Sem título",
+                         artist=(item.get("artist") or {}).get("name") or "",
+                         url=item["preview"], source="Deezer (preview oficial de 30s)",
+                         duration=30, license="preview oficial; não é a música completa",
+                         page_url=item.get("link") or "", preview=True))
+    return out
+
+
+def deezer_chart(limit: int = 25) -> list[Track]:
+    data = http_json(qs("https://api.deezer.com/chart/0/tracks", {"limit": limit}))
+    out = []
+    for item in data.get("data", []):
+        if item.get("preview"):
+            out.append(Track(title=item.get("title") or "Sem título",
+                             artist=(item.get("artist") or {}).get("name") or "",
+                             url=item["preview"], source="Deezer Chart (preview oficial de 30s)",
+                             duration=30, license="preview oficial; não é a música completa",
+                             page_url=item.get("link") or "", preview=True))
+    return out
+
+
+def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
+               allow_preview: bool = True) -> list[Track]:
+    jobs: list[tuple[str, Any]] = [
+        ("own", lambda: own_music(query)),
+        ("audius", lambda: audius_search(query, 8)),
+        ("jamendo", lambda: jamendo_search(query, limit=8)),
+        ("archive", lambda: archive_search(query, 4)),
+    ]
+    if allow_preview:
+        jobs.append(("deezer", lambda: deezer_preview_search(query, 5)))
+    tracks: list[Track] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        futures = {pool.submit(fn): name for name, fn in jobs}
+        for fut in concurrent.futures.as_completed(futures, timeout=25):
+            try:
+                tracks.extend(fut.result())
+            except Exception as exc:
+                log.warning("fonte %s falhou: %s", futures[fut], exc)
+    seen: set[tuple[str, str, bool]] = set()
+    ranked = []
+    for track in tracks:
+        track.score = score_track(track, query, title, artist)
+        key = (norm(track.title), norm(track.artist), track.preview)
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append(track)
+    ranked.sort(key=lambda t: t.score, reverse=True)
+    return ranked[:limit]
+
+
+GENRE_TERMS = {
+    "sertanejo": "sertanejo", "modao": "sertanejo raiz modão", "forro": "forró",
+    "funk": "funk brasileiro", "pagode": "pagode", "samba": "samba", "mpb": "MPB",
+    "pop": "pop", "rock": "rock", "rock classico": "classic rock", "jazz": "jazz",
+    "latina": "latin pop reggaeton", "eletronica": "electronic dance", "gospel": "gospel",
+    "rap": "hip hop rap", "anos 80": "80s hits", "anos 90": "90s hits",
+    "anos 2000": "2000s hits", "antiga": "oldies classic hits", "atual": "top hits 2026",
+}
+AUDIUS_GENRES = {"eletronica": "Electronic", "dance": "Dance", "rap": "Hip-Hop/Rap", "hip hop": "Hip-Hop/Rap",
+                 "rock": "Rock", "pop": "Pop", "jazz": "Jazz", "latina": "Latin", "country": "Country"}
+
+
+def random_track(genre: str = "", era: str = "", country: str = "", language: str = "",
+                 mood: str = "", current_only: bool = False) -> Track | None:
+    genre_n, era_n = norm(genre), norm(era)
+    term = GENRE_TERMS.get(genre_n, genre)
+    if era_n in {"atual", "nova", "novas", "2026", "deste ano"}:
+        current_only = True
+    if era_n and era_n not in {"atual", "nova", "novas", "2026", "deste ano"}:
+        term = f"{term} {era}".strip()
+    if country:
+        term = f"{term} {country}".strip()
+    if language:
+        term = f"{term} {language}".strip()
+    if mood:
+        term = f"{term} {mood}".strip()
+
+    candidates: list[Track] = []
+    jobs = []
+    if current_only:
+        jobs += [lambda: audius_trending(AUDIUS_GENRES.get(genre_n, ""), 25),
+                 lambda: jamendo_search(tags=term, limit=20, order="popularity_week"),
+                 lambda: deezer_chart(25)]
+    jobs += [lambda: audius_search(term or "music", 20),
+             lambda: jamendo_search(query=term, tags=term, limit=20, order="popularity_total"),
+             lambda: archive_search(term or "music", 5),
+             lambda: deezer_preview_search(term or "music", 10),
+             lambda: own_music()]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(j) for j in jobs], timeout=25):
+            try:
+                candidates.extend(fut.result())
+            except Exception as exc:
+                log.warning("random source falhou: %s", exc)
+    # era numérica: filtra quando há ano conhecido; se zerar, mantém candidatos
+    m = re.search(r"(19|20)\d0", era_n)
+    if m:
+        decade = int(m.group(0))
+        filtered = [t for t in candidates if t.year and decade <= t.year < decade + 10]
+        if filtered:
+            candidates = filtered
+    # relevância ao pedido (gênero/era) antes de sortear, para não vir qualquer coisa
+    words = {w for w in norm(term).split() if len(w) > 2}
+    def relevance(t: Track) -> int:
+        hay = norm(f"{t.title} {t.artist} {t.genre}")
+        return sum(1 for w in words if w in hay)
+    if words:
+        best = max((relevance(t) for t in candidates), default=0)
+        if best:
+            candidates = [t for t in candidates if relevance(t) >= max(1, best - 1)]
+    full = [t for t in candidates if not t.preview]
+    pool_tracks = full or candidates
+    return random.choice(pool_tracks) if pool_tracks else None
+
+
+# Rádios públicas verificadas em 15/12/2026 (complemento, programação ao vivo).
+RADIOS = {
+    "hits atuais": ("Top Hits (EUA)", "https://api.onlyhit.us/tophits"),
+    "top charts": ("Top Hits (EUA)", "https://api.onlyhit.us/tophits"),
+    "sertanejo atual": ("97 FM Natal", "https://azevedo.jmvstream.com/stream"),
+    "forro": ("Webradio Forró Ceará", "https://radio.forroceara.com.br/listen/forroceara/radio.mp3"),
+    "pop brasileiro": ("Rádio Disney Brasil", "https://playerservices.streamtheworld.com/api/livestream-redirect/DISNEY_BRA_SP.mp3"),
+    "anos 80": ("Heart 80s (Reino Unido)", "https://media-ssl.musicradio.com/Heart80sMP3"),
+    "anos 90": ("Heart 90s (Reino Unido)", "https://media-ssl.musicradio.com/Heart90sMP3"),
+    "rock classico": ("RdMix Classic Rock", "https://cast1.torontocast.com:4610/stream"),
+    "jazz": ("SomaFM Secret Agent", "https://ice6.somafm.com/secretagent-128-mp3"),
+    "relaxante": ("SomaFM Groove Salad", "https://ice6.somafm.com/groovesalad-128-mp3"),
+    "antigas": ("Gold (Reino Unido)", "https://media-ssl.musicradio.com/GoldMP3"),
+}
+
+
+def radio_browser_search(category: str) -> Track | None:
+    term = GENRE_TERMS.get(norm(category), category)
+    params = {"tag": term.split()[0], "hidebroken": "true", "order": "clickcount",
+              "reverse": "true", "limit": 10, "codec": "MP3"}
+    if norm(category) in {"sertanejo atual", "forro", "funk", "pop brasileiro"}:
+        params["countrycode"] = "BR"
+    data = http_json(qs("https://de1.api.radio-browser.info/json/stations/search", params))
+    for station in data:
+        url = station.get("url_resolved") or station.get("url")
+        if url and url.startswith("https://"):
+            return Track(title=station.get("name") or category, artist="Rádio online ao vivo",
+                         url=url, source="Radio Browser", genre=station.get("tags", ""),
+                         license="stream público da emissora; programação ao vivo")
+    return None
+
+
+def play_result(track: Track, spoken: str) -> dict[str, Any]:
+    register_track(track)
+    return {
+        "content": [
+            {"type": "text", "text": spoken},
+            {"type": "resource_link", "uri": "resource://read_from_http",
+             "name": track.label[:120], "description": track.url, "mimeType": track.mime_type},
+        ],
+        "structuredContent": {"track": track.public(), "spoken": spoken},
+        "isError": False,
+    }
+
+
+def text_result(text: str, structured: dict[str, Any] | None = None, error: bool = False) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}],
+            "structuredContent": structured or {"text": text}, "isError": error}
+
+
+# --------------------------------------------------------------------------- notícias/info
+FEEDS = {
+    "geral": [("BBC Brasil", "https://feeds.bbci.co.uk/portuguese/rss.xml"),
+              ("CNN Brasil", "https://www.cnnbrasil.com.br/rss/"),
+              ("Agência Brasil", "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml")],
+    "brasil": [("BBC Brasil", "https://feeds.bbci.co.uk/portuguese/brasil/rss.xml"),
+               ("CNN Brasil", "https://www.cnnbrasil.com.br/rss/")],
+    "mundo": [("BBC Brasil Internacional", "https://feeds.bbci.co.uk/portuguese/internacional/rss.xml")],
+}
+TOPIC_QUERIES = {
+    "esporte": "esporte futebol Brasil", "futebol": "futebol Brasil", "corinthians": "Corinthians",
+    "politica": "política Brasil", "economia": "economia Brasil dólar", "tecnologia": "tecnologia inteligência artificial",
+    "entretenimento": "entretenimento música cinema Brasil", "saude": "saúde Brasil",
+}
+
+
+def parse_rss(data: bytes, source: str) -> list[dict[str, str]]:
+    root = ET.fromstring(data)
+    items = []
+    for item in root.findall(".//item"):
+        def txt(tag: str) -> str:
+            el = item.find(tag)
+            return clean_text(el.text or "", 600) if el is not None and el.text else ""
+        published = txt("pubDate")
+        when = ""
+        if published:
+            try:
+                when = fmt_dt(parsedate_to_datetime(published))
+            except Exception:
+                when = published
+        src_el = item.find("source")
+        items.append({"title": txt("title"), "summary": txt("description"), "link": txt("link"),
+                      "source": clean_text(src_el.text or "", 80) if src_el is not None and src_el.text else source,
+                      "published": when})
+    return [i for i in items if i["title"]]
+
+
+def fetch_feed(source: str, url: str) -> list[dict[str, str]]:
+    data, _, _ = http_get(url, timeout=15, headers={"Accept": "application/rss+xml, application/xml, text/xml"})
+    return parse_rss(data, source)
+
+
+def google_news(query: str) -> list[dict[str, str]]:
+    url = qs("https://news.google.com/rss/search", {"q": query, "hl": "pt-BR", "gl": "BR", "ceid": "BR:pt-419"})
+    return fetch_feed("Google Notícias", url)
+
+
+def get_news(topic: str = "geral", query: str = "", scope: str = "", limit: int = 5) -> list[dict[str, str]]:
+    topic_n = norm(topic or "geral")
+    items: list[dict[str, str]] = []
+    search_query = query.strip()
+    if not search_query and topic_n in TOPIC_QUERIES:
+        search_query = TOPIC_QUERIES[topic_n]
+    jobs = []
+    if search_query:
+        jobs.append(lambda: google_news(search_query))
+    feed_key = "mundo" if norm(scope) in {"mundo", "internacional", "global"} else ("brasil" if norm(scope) == "brasil" else "geral")
+    if topic_n in FEEDS:
+        feed_key = topic_n
+    for source, url in FEEDS.get(feed_key, FEEDS["geral"]):
+        jobs.append(lambda s=source, u=url: fetch_feed(s, u))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(j) for j in jobs], timeout=25):
+            try:
+                items.extend(fut.result())
+            except Exception as exc:
+                log.warning("feed falhou: %s", exc)
+    # relevância simples + deduplicação por título
+    terms = set(norm(search_query or topic).split()) - {"brasil", "de", "do", "da"}
+    def rank(item: dict[str, str]) -> int:
+        hay = norm(item["title"] + " " + item["summary"])
+        return sum(3 if t in norm(item["title"]) else 1 for t in terms if t in hay)
+    if terms:
+        relevant = [i for i in items if rank(i) > 0]
+        if relevant:
+            items = relevant
+        items.sort(key=rank, reverse=True)
+    seen, out = set(), []
+    for item in items:
+        key = norm(item["title"])[:100]
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+        if len(out) >= max(1, min(limit, 8)):
+            break
+    return out
+
+
+def format_news(items: list[dict[str, str]], heading: str) -> str:
+    if not items:
+        return f"Não consegui confirmar notícias atualizadas agora ({fmt_dt()}). Tente de novo em alguns minutos."
+    lines = [f"{heading} — consultado em {fmt_dt()} (horário de Brasília):"]
+    for i, item in enumerate(items, 1):
+        when = f", {item['published']}" if item.get("published") else ""
+        summary = f" {item['summary']}" if item.get("summary") and norm(item["summary"]) != norm(item["title"]) else ""
+        lines.append(f"{i}. {item['title']}.{summary} Fonte: {item['source']}{when}.")
+    return "\n".join(lines)
+
+
+def exchange_rates(currencies: list[str] | None = None) -> str:
+    wanted = [c.upper() for c in (currencies or ["USD", "EUR", "BTC"])]
+    pairs = ",".join(f"{c}-BRL" for c in wanted)
+    data = http_json(f"https://economia.awesomeapi.com.br/json/last/{pairs}")
+    names = {"USD": "Dólar", "EUR": "Euro", "BTC": "Bitcoin", "GBP": "Libra"}
+    lines = []
+    for code in wanted:
+        item = data.get(code + "BRL")
+        if not item:
+            continue
+        bid = float(item["bid"])
+        pct = float(item.get("pctChange") or 0)
+        value = f"R$ {bid:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        lines.append(f"{names.get(code, code)}: {value} (variação de {pct:+.2f}%, cotação de {item.get('create_date','')}).")
+    return (" ".join(lines) + f" Fonte: AwesomeAPI, consultado em {fmt_dt()} (horário de Brasília).") if lines else "Não consegui obter a cotação agora."
+
+
+WMO = {0: "céu limpo", 1: "predomínio de sol", 2: "parcialmente nublado", 3: "nublado", 45: "neblina", 48: "neblina",
+       51: "garoa fraca", 53: "garoa", 55: "garoa forte", 61: "chuva fraca", 63: "chuva", 65: "chuva forte",
+       80: "pancadas de chuva", 81: "pancadas de chuva", 82: "pancadas fortes", 95: "trovoada", 96: "trovoada com granizo", 99: "trovoada com granizo"}
+
+
+def weather(city: str) -> str:
+    geo = http_json(qs("https://geocoding-api.open-meteo.com/v1/search",
+                       {"name": city, "count": 1, "language": "pt", "format": "json"}))
+    results = geo.get("results") or []
+    if not results:
+        return f"Não encontrei a cidade {city} para consultar o clima."
+    place = results[0]
+    data = http_json(qs("https://api.open-meteo.com/v1/forecast", {
+        "latitude": place["latitude"], "longitude": place["longitude"],
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+        "timezone": "auto", "forecast_days": 1}))
+    cur, daily = data.get("current", {}), data.get("daily", {})
+    name = ", ".join(x for x in [place.get("name"), place.get("admin1"), place.get("country")] if x)
+    return (f"Em {name}, agora faz {cur.get('temperature_2m')}°C, sensação de {cur.get('apparent_temperature')}°C, "
+            f"{WMO.get(cur.get('weather_code'), 'tempo variável')}, umidade de {cur.get('relative_humidity_2m')}% e vento de "
+            f"{cur.get('wind_speed_10m')} km/h. Hoje a máxima é {daily.get('temperature_2m_max', ['?'])[0]}°C, a mínima "
+            f"{daily.get('temperature_2m_min', ['?'])[0]}°C e a chance máxima de chuva é "
+            f"{daily.get('precipitation_probability_max', ['?'])[0]}%. Fonte: Open-Meteo, consultado em {fmt_dt()}.")
+
+
+def current_info(query: str) -> str:
+    items = get_news(query=query, limit=5)
+    text = format_news(items, f"Informações atuais sobre {query}")
+    # complemento enciclopédico quando existir, sem substituir notícia
+    try:
+        wiki = http_json(qs("https://pt.wikipedia.org/w/api.php", {
+            "action": "query", "prop": "extracts", "exintro": 1, "explaintext": 1,
+            "titles": query, "format": "json", "redirects": 1}), timeout=10)
+        pages = (wiki.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            if page.get("extract"):
+                text += "\nContexto (Wikipédia): " + clean_text(page["extract"], 350)
+                break
+    except Exception:
+        pass
+    return text
+
+
+# --------------------------------------------------------------------------- tools MCP
+def tool_defs() -> list[dict[str, Any]]:
+    def obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+        return {"type": "object", "properties": props, "required": required or [], "additionalProperties": False}
+    s = {"type": "string"}
+    return [
+        {"name": "play_song", "description": "TOCAR música específica pelo nome e/ou artista, de qualquer país e época, antiga ou atual. Use sempre que o usuário pedir 'toca', 'coloca' ou 'quero ouvir' uma música/artista. Procura primeiro áudio completo legal (arquivos próprios, Audius, Jamendo, Internet Archive); se só houver preview oficial de 30 segundos, avisa claramente. Nunca diga que não pode tocar sem chamar esta tool.",
+         "inputSchema": obj({"query": {**s, "description": "Nome da música e artista, ex.: Evidências Chitãozinho e Xororó"},
+                             "title": s, "artist": s,
+                             "allow_preview": {"type": "boolean", "description": "Permitir preview de 30s se não houver completa", "default": True}}, ["query"])},
+        {"name": "search_song", "description": "Pesquisar uma música específica pelo nome/artista e listar o que foi encontrado (completa ou preview de 30s), sem tocar ainda.",
+         "inputSchema": obj({"query": s, "limit": {"type": "integer", "minimum": 1, "maximum": 10}}, ["query"])},
+        {"name": "play_random_song", "description": "TOCAR uma música aleatória/surpresa, atual ou antiga, do mundo todo. Use para 'toca qualquer música', 'música aleatória', 'surpreende', com gênero, década/era, país, idioma ou clima opcionais. current_only=true para música atual/deste ano/em alta.",
+         "inputSchema": obj({"genre": s, "era": {**s, "description": "atual, anos 80, anos 90, antiga etc."},
+                             "country": s, "language": s, "mood": s, "current_only": {"type": "boolean"}})},
+        {"name": "play_radio", "description": "Complemento: tocar rádio online pública ao vivo por estilo/época (hits atuais, sertanejo atual, forró, anos 80/90, rock clássico, jazz). Rádio toca a programação ao vivo, não uma música específica.",
+         "inputSchema": obj({"category": s}, ["category"])},
+        {"name": "stop_music", "description": "Explicar como parar a música no aparelho. Use quando pedirem para parar/pausar.",
+         "inputSchema": obj({})},
+        {"name": "get_news", "description": "Buscar notícias atualizadas do Brasil e do mundo por tema ou assunto: geral, esporte, futebol, Corinthians, política, economia, tecnologia, entretenimento. Use sempre para 'notícias de hoje', 'o que aconteceu', placar/assunto atual. Responda com fonte e data/hora; nunca mande o usuário visitar um site.",
+         "inputSchema": obj({"topic": s, "query": s, "scope": {**s, "description": "Brasil ou mundo"},
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 8}})},
+        {"name": "search_current_info", "description": "Pesquisar informação atual que muda com o tempo (acontecimento, resultado, lançamento, preço, quem ganhou, situação de hoje). Retorna fontes recentes com data/hora.",
+         "inputSchema": obj({"query": s}, ["query"])},
+        {"name": "get_exchange_rates", "description": "Cotação atual do dólar, euro e Bitcoin em reais. Use sempre que perguntarem quanto está o dólar/euro/Bitcoin agora.",
+         "inputSchema": obj({"currencies": {"type": "array", "items": s, "description": "Ex.: USD, EUR, BTC"}})},
+        {"name": "get_weather", "description": "Clima atual e previsão de hoje para uma cidade. Use para perguntas de tempo/temperatura/chuva.",
+         "inputSchema": obj({"city": s}, ["city"])},
+        {"name": "get_current_datetime", "description": "Data e hora atuais no Brasil. Use para hoje, agora, dia da semana e qualquer referência à data atual.",
+         "inputSchema": obj({})},
+    ]
+
+
+def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    STATE["tools_calls"] += 1
+    if name == "play_song":
+        query = str(args.get("query") or f"{args.get('title','')} {args.get('artist','')}").strip()
+        allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
+        tracks = search_all(query, str(args.get("title") or ""), str(args.get("artist") or ""),
+                            limit=8, allow_preview=allow_preview)
+        if not tracks:
+            return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
+        track = tracks[0]
+        if track.preview:
+            spoken = (f"Encontrei {track.label}, mas nos catálogos legais só tenho o preview oficial de 30 segundos. "
+                      f"Vou tocar esse trecho agora. Fonte: {track.source}.")
+        else:
+            spoken = f"Tocando {track.label}. Fonte: {track.source}."
+        return play_result(track, spoken)
+    if name == "search_song":
+        query = str(args.get("query") or "")
+        tracks = search_all(query, limit=int(args.get("limit") or 8))
+        if not tracks:
+            return text_result(f"Não encontrei “{query}” nos catálogos legais disponíveis.", {"tracks": []})
+        lines = [f"Resultados para “{query}”:"]
+        for i, t in enumerate(tracks, 1):
+            kind = "preview de 30s" if t.preview else "música completa"
+            lines.append(f"{i}. {t.label} — {kind}, fonte {t.source}" + (f", {t.year}" if t.year else "") + ".")
+        return text_result("\n".join(lines), {"tracks": [t.public() for t in tracks]})
+    if name == "play_random_song":
+        track = random_track(genre=str(args.get("genre") or ""), era=str(args.get("era") or ""),
+                             country=str(args.get("country") or ""), language=str(args.get("language") or ""),
+                             mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
+        if not track:
+            return text_result("Não consegui achar uma música aleatória agora. Tente pedir um gênero, por exemplo sertanejo, rock clássico ou hits atuais.", error=True)
+        kind = "preview oficial de 30 segundos" if track.preview else "música completa"
+        return play_result(track, f"Escolhi {track.label}, {kind}. Fonte: {track.source}.")
+    if name == "play_radio":
+        category = str(args.get("category") or "hits atuais")
+        found = RADIOS.get(norm(category))
+        track = None
+        if found:
+            track = Track(title=found[0], artist="Rádio online ao vivo", url=found[1], source="Rádio pública",
+                          genre=category, license="stream público da emissora; programação ao vivo",
+                          extra={"radio": True})
+        else:
+            track = radio_browser_search(category)
+            if track:
+                track.extra["radio"] = True
+        if not track:
+            return text_result(f"Não encontrei uma rádio pública de {category} agora.", error=True)
+        return play_result(track, f"Tocando {track.title}, rádio ao vivo de {category}. É a programação da emissora neste momento, não uma música específica.")
+    if name == "stop_music":
+        return text_result("Para parar a música, aperte o botão BOOT da placa uma vez. Se continuar, aperte RESET uma vez.")
+    if name == "get_news":
+        topic = str(args.get("topic") or "geral")
+        items = get_news(topic=topic, query=str(args.get("query") or ""), scope=str(args.get("scope") or ""),
+                         limit=int(args.get("limit") or 5))
+        heading = "Notícias atualizadas" + (f" sobre {args.get('query')}" if args.get("query") else f" de {topic}")
+        return text_result(format_news(items, heading), {"items": items, "consulted_at": fmt_dt()})
+    if name == "search_current_info":
+        query = str(args.get("query") or "")
+        return text_result(current_info(query), {"query": query, "consulted_at": fmt_dt()})
+    if name == "get_exchange_rates":
+        currencies = args.get("currencies") or ["USD", "EUR", "BTC"]
+        return text_result(exchange_rates([str(c) for c in currencies]))
+    if name == "get_weather":
+        return text_result(weather(str(args.get("city") or "")))
+    if name == "get_current_datetime":
+        weekdays = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+        d = now_local()
+        return text_result(f"Agora são {d.strftime('%H:%M')} de {weekdays[d.weekday()]}, {d.strftime('%d/%m/%Y')}, horário de Brasília.")
+    raise ValueError(f"tool desconhecida: {name}")
+
+
+# --------------------------------------------------------------------------- resources/read (áudio paginado)
+RADIO_STREAMS: dict[str, dict[str, Any]] = {}
+
+
+def read_audio_page(url: str, start: int, end: int) -> tuple[bytes, str, bool]:
+    """Retorna (bytes, mime, acabou). Página padrão de 100 KiB.
+
+    Protocolo observado no ecossistema Xiaozhi: a tool devolve ResourceLink
+    uri=resource://read_from_http e description=<URL do áudio>; o cliente chama
+    resources/read com arguments {url, start, end}; o servidor devolve blob
+    base64 da página e, no fim, o marcador de texto [DONE].
+    """
+    track = registered_track(url)
+    if track is None:
+        raise PermissionError("URL de áudio não registrada por uma tool recente")
+    size = max(1, min((end - start) if end > start else PAGE_SIZE, PAGE_SIZE))
+    if url.startswith("own://"):
+        rel = urllib.parse.unquote(url[len("own://"):])
+        path = (MUSIC_DIR / rel).resolve()
+        if MUSIC_DIR.resolve() not in path.parents and path != MUSIC_DIR.resolve():
+            raise PermissionError("caminho inválido")
+        data = path.read_bytes()[start:start + size]
+        return data, track.mime_type, len(data) == 0
+    if track.extra.get("radio"):
+        # stream ao vivo não tem Range: mantém uma conexão sequencial por URL
+        state = RADIO_STREAMS.get(url)
+        if state is None or start == 0 or time.time() - state["started"] > RADIO_MAX_SECONDS:
+            if state:
+                try:
+                    state["resp"].close()
+                except Exception:
+                    pass
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Icy-MetaData": "0"})
+            resp = urllib.request.urlopen(req, timeout=20)
+            state = {"resp": resp, "started": time.time(), "mime": resp.headers.get_content_type() or "audio/mpeg"}
+            RADIO_STREAMS[url] = state
+        if time.time() - state["started"] > RADIO_MAX_SECONDS:
+            return b"", state["mime"], True
+        data = state["resp"].read(size)
+        return data, state["mime"], len(data) == 0
+    headers = {"Range": f"bytes={start}-{start + size - 1}"}
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            mime = resp.headers.get_content_type() or track.mime_type
+            if resp.status == 200 and start > 0:
+                # servidor ignorou Range: lê e descarta até o offset (arquivos de música são pequenos)
+                remaining = start
+                while remaining > 0:
+                    chunk = resp.read(min(65536, remaining))
+                    if not chunk:
+                        return b"", mime, True
+                    remaining -= len(chunk)
+            data = resp.read(size)
+            return data, mime, len(data) == 0
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416:  # Range além do fim = acabou
+            return b"", track.mime_type, True
+        raise
+
+
+def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
+    method = msg.get("method", "")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+    log.info("MCP %s%s", method, f" tool={params.get('name')}" if method == "tools/call" else "")
+    if msg_id is None:  # notificação
+        return None
+    try:
+        if method == "initialize":
+            result = {
+                "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": False, "listChanged": False}},
+                "serverInfo": {"name": APP_NAME, "version": VERSION},
+                "instructions": "Música específica/aleatória legal, rádio pública, notícias atuais, cotações, clima e busca atual para o agente Ivazildo.",
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": tool_defs()}
+        elif method == "tools/call":
+            result = call_tool(str(params.get("name") or ""), params.get("arguments") or {})
+        elif method == "resources/list":
+            result = {"resources": [{"uri": "resource://read_from_http", "name": "Áudio paginado do Ivazildo",
+                                     "description": "Use com arguments {url,start,end}; páginas de 100 KiB em blob base64 e [DONE] no fim.",
+                                     "mimeType": "audio/mpeg"}]}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": []}
+        elif method == "resources/read":
+            uri = str(params.get("uri") or "")
+            arguments = params.get("arguments") or {}
+            url = str(arguments.get("url") or (uri if uri != "resource://read_from_http" else ""))
+            start = int(arguments.get("start") or 0)
+            end = int(arguments.get("end") or (start + PAGE_SIZE))
+            if not url:
+                raise ValueError("resources/read sem url do áudio")
+            data, mime, done = read_audio_page(url, start, end)
+            log.info("resources/read start=%s bytes=%s done=%s", start, len(data), done or not data)
+            if done or not data:
+                result = {"contents": [{"uri": uri or "resource://read_from_http",
+                                        "mimeType": "text/plain", "text": "[DONE]"}]}
+            else:
+                result = {"contents": [{"uri": uri or "resource://read_from_http", "mimeType": mime,
+                                        "blob": base64.b64encode(data).decode("ascii")}]}
+        elif method == "prompts/list":
+            result = {"prompts": []}
+        else:
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32601, "message": f"método não suportado: {method}"}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    except PermissionError as exc:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+    except Exception as exc:
+        log.exception("erro em %s", method)
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}}
+
+
+# --------------------------------------------------------------------------- transporte
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        body = json.dumps({"service": APP_NAME, "version": VERSION, "xiaozhi_connected": STATE["connected"],
+                           "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
+                           "time": fmt_dt()}, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # silencia access log
+        pass
+
+
+def start_health_server() -> None:
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("health HTTP em 0.0.0.0:%s", port)
+
+
+async def run_websocket(endpoint: str) -> None:
+    if websockets is None:
+        raise RuntimeError("instale as dependências: pip install -r requirements.txt")
+    backoff = 2
+    while True:
+        try:
+            log.info("conectando ao endpoint MCP do Xiaozhi (token oculto)…")
+            async with websockets.connect(endpoint, max_size=8 * 1024 * 1024,
+                                          ping_interval=30, ping_timeout=30) as ws:
+                STATE.update(connected=True, last_connect=fmt_dt(), last_error=None)
+                connected_at = time.monotonic()
+                log.info("conectado ao Xiaozhi; aguardando initialize/tools")
+                send_lock = asyncio.Lock()
+
+                async def process(raw: str) -> None:
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        return
+                    # tools podem demorar (busca externa): não bloquear o ping/leitura
+                    response = await asyncio.to_thread(handle_rpc, msg)
+                    if response is not None:
+                        async with send_lock:
+                            await ws.send(json.dumps(response, ensure_ascii=False))
+
+                tasks: set[asyncio.Task] = set()
+                async for raw in ws:
+                    task = asyncio.create_task(process(raw if isinstance(raw, str) else raw.decode("utf-8", "replace")))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+        except Exception as exc:
+            STATE.update(connected=False, last_error=f"{type(exc).__name__}: {exc}")
+            log.warning("conexão caiu (%s); tentando de novo em %ss", exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+        else:
+            STATE.update(connected=False)
+            # se o servidor fechar na hora, espera antes de reconectar (sem loop)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+
+
+def run_stdio() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        response = handle_rpc(json.loads(line))
+        if response is not None:
+            print(json.dumps(response, ensure_ascii=False), flush=True)
+
+
+def main() -> None:
+    if "--stdio" in sys.argv:
+        run_stdio()
+        return
+    start_health_server()
+    endpoint = os.getenv("MCP_ENDPOINT", "").strip()
+    if not endpoint:
+        log.error("Defina MCP_ENDPOINT com o endereço wss://api.xiaozhi.me/mcp/?token=... do agente Ivazildo "
+                  "(Console > Configure > Extensions > Custom Services > MCP Endpoint). Nunca coloque esse token no código/GitHub.")
+        # mantém o health de pé para o deploy não cair em loop enquanto configura
+        threading.Event().wait()
+        return
+    if not endpoint.startswith(("wss://", "ws://")):
+        log.error("MCP_ENDPOINT deve começar com wss://")
+        threading.Event().wait()
+        return
+    asyncio.run(run_websocket(endpoint))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ivazildo-musica-mcp
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /
+    envVars:
+      - key: MCP_ENDPOINT
+        sync: false
+      - key: TIMEZONE
+        value: America/Sao_Paulo
+      - key: JAMENDO_CLIENT_ID
+        sync: false
