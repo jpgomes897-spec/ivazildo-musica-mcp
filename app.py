@@ -6,7 +6,9 @@ Um único processo:
 - expõe tools MCP por JSON-RPC (initialize/tools/list/tools/call/resources/read);
 - mantém uma página HTTP simples em PORT para o Render reconhecer o web service.
 
-Sem extração de YouTube/Spotify. Fontes de música:
+Sem extração de YouTube/Spotify (modo Spotify só lê o que está
+tocando na conta do João e mostra a letra; o áudio toca no celular).
+Fontes de música:
 Audius, Jamendo via Openverse (sem chave) e Internet Archive
 (coleções abertas/licenciadas), arquivos próprios em ./music e, como fallback
 explicitamente rotulado, preview oficial de 30s da Deezer.
@@ -53,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.12"
+VERSION = "0.8.0"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -146,6 +148,47 @@ class Track:
         d.pop("url", None)  # não despejar URL assinada/longas no contexto do modelo
         d["full_track"] = not self.preview
         return d
+
+
+# v0.7.13 (Joao 16/12: "ta achando so musicas estranhas remix",
+# apos Girassol do IVYSON e Mind Over Matter): remix/flip/dub/edit
+# completo vencia a previa oficial do artista certo, e homonima de
+# mesmo titulo (outra musica) idem. Ordem pedida: original completa
+# > cover fiel completa > previa oficial do artista certo > remix
+# estranho (so se nao houver nada, e anunciando que e remix).
+STRANGE_MARKERS = (
+    "remix", "flip", "dub", "bootleg", "mashup", "nightcore",
+    "slowed", "sped up", "speed up", "phonk", "rework", "vip mix",
+    "extended mix", "club mix", "dance mix", "radio edit", "edit",
+    "mtg", "bass boosted", "8d audio", "reverb", "lofi remix",
+    "trap remix", "funk remix", "megamix", "dj mix",
+)
+BAD_MARKERS = (
+    "karaoke", "guia", "instrumental", "tribute", "backing",
+    "playback", "minus one", "sem vocal",
+)
+
+
+def _has_marker(text: str, markers: tuple[str, ...]) -> bool:
+    hay = f" {norm(text)} "
+    return any(f" {m} " in hay for m in markers)
+
+
+def is_strange_track(track: "Track", query: str = "") -> bool:
+    """Remix/flip/dub/edit estranho (salvo se foi isso que pediram)."""
+    if query and _has_marker(query, STRANGE_MARKERS):
+        return False
+    if _has_marker(track.title, STRANGE_MARKERS):
+        return True
+    # Titulo de upload de DJ ("... - 205 bpm") nao e a musica pedida.
+    return bool(re.search(r"\b\d{2,3}\s*bpm\b", norm(track.title)))
+
+
+def is_bad_track(track: "Track", query: str = "") -> bool:
+    """Guia/karaoke/instrumental: nao e a musica, nem como versao."""
+    if query and _has_marker(query, BAD_MARKERS):
+        return False
+    return _has_marker(track.title, BAD_MARKERS)
 
 
 # Registro anti-SSRF: resources/read só lê URL que uma tool acabou de gerar.
@@ -395,9 +438,9 @@ def fetch_lyrics_for(track: Track, wanted_title: str = "", wanted_artist: str = 
     titulo+artista do pedido, titulo+artista da faixa, cortes do
     pedido livre e so o titulo (fuzzy), com a duracao desempatando.
     """
-    if "remix" in norm(track.title):
-        # Remix muda a estrutura: letra sincronizada do original
-        # ficaria fora do tempo. Titulo + animacao apenas.
+    if is_strange_track(track, query):
+        # Remix/flip/dub muda a estrutura: letra sincronizada do
+        # original ficaria fora do tempo. Titulo + animacao apenas.
         LAST_LYRICS["error"] = "remix_sem_letra_sincronizada"
         return []
     if track.preview:
@@ -758,9 +801,14 @@ def score_track(track: Track, query: str, title: str = "", artist: str = "") -> 
         q_words = set(q.split())
         score += 8 * len(q_words & set(t.split()))
         score += 6 * len(q_words & set(a.split()))
-    if any(w in t for w in ("cover", "karaoke", "guia", "instrumental", "tribute")) and not any(
-            w in q for w in ("cover", "karaoke", "instrumental")):
-        score -= 80
+    # v0.7.13: cover fiel e aceitavel (penalidade leve); remix
+    # estranho e guia/karaoke sao fortemente penalizados.
+    if is_strange_track(track, query):
+        score -= 180
+    if is_bad_track(track, query):
+        score -= 200
+    if _has_marker(track.title, ("cover",)) and not _has_marker(query, ("cover",)):
+        score -= 20
     if not track.preview:
         score += 25
     if track.source == "Arquivos próprios":
@@ -1077,6 +1125,7 @@ def canonical_metadata(query: str) -> dict[str, Any]:
         if best is not None and best_cov >= 0.6:
             result = {"title": best.get("trackName") or "",
                       "artist": best.get("artistName") or "",
+                      "genre": best.get("primaryGenreName") or "",
                       "duration": int(round((best.get("trackTimeMillis") or 0) / 1000))}
     except Exception as exc:  # noqa: BLE001 - metadado e bonus, nao trava
         log.warning("canonical_metadata falhou: %s", exc)
@@ -1180,12 +1229,35 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                      len(gated), len(ranked), query)
         ranked = gated
 
-    # Ranking v0.7.4 (Joao: "ta tocando so 30 segundos"): versao
-    # COMPLETA do titulo pedido (cover/remix/outro artista, anunciada
-    # como versao) vem ANTES da previa oficial do original. Guia/
-    # karaoke/instrumental nao conta como versao.
+    # Ranking v0.7.13 (Joao: "so musicas estranhas remix"): ordem
+    # 0 original completa, 1 cover FIEL completa, 2 previa oficial
+    # do artista certo, 3 remix estranho/homonima completa (so se
+    # nao houver nada acima), 4 outra completa, 5 guia/karaoke.
+    # Cover fiel = titulo casa E (cita o artista original, se diz
+    # cover, ou duracao perto da original). Homonima de mesmo titulo
+    # com duracao longe e sem citacao e outra musica: cai p/ tier 3,
+    # atras da previa oficial (Girassol do IVYSON virava upload
+    # qualquer de mesmo nome).
     q, wanted_title, wanted_artist = norm(query), norm(title), norm(artist)
-    bad_words = ("karaoke", "guia", "instrumental", "tribute", "backing")
+    # Referencia de duracao da faixa original (previa Deezer do
+    # artista certo ou metadado canonico).
+    ref_duration = next((int(t.extra.get("full_duration") or 0) for t in ranked
+                         if t.preview and t.extra.get("full_duration")
+                         and (not artist or _name_match(artist, t.artist))), 0) \
+        or int(canonical.get("duration") or 0)
+    def faithful_cover(t: Track) -> bool:
+        tt = norm(t.title)
+        if wanted_artist and wanted_artist in tt:
+            return True
+        if _has_marker(t.title, ("cover", "versao", "acoustic", "acustico")):
+            return True
+        if ref_duration and t.duration:
+            # Titulo de uma palavra so ("Girassol") tem homonima
+            # demais: sem citacao/rotulo cover, so duracao quase
+            # identica prova que e a mesma musica.
+            tol = 8 if len(wanted_title.split()) <= 1 else max(20, ref_duration * 0.10)
+            return abs(t.duration - ref_duration) <= tol
+        return len(wanted_title.split()) > 1  # sem referencia, idem
     def tier(t: Track) -> int:
         tt, aa = norm(t.title), norm(t.artist)
         title_exact = bool(wanted_title and (tt == wanted_title
@@ -1194,61 +1266,60 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                            or tt.endswith(" - " + wanted_title)
                            or (" - " + wanted_title + " (") in tt
                            or (tt.startswith(wanted_title + " ") and any(
-                               w in tt for w in ("cover", "remix", "versao",
+                               w in tt for w in ("cover", "versao",
                                                   "remaster", "ao vivo", "live")))
                            or (wanted_title in tt and any(
-                               w in tt for w in ("cover", "remix", "versao")))))
+                               w in tt for w in ("cover", "versao")))))
         title_match = title_exact or bool((wanted_title and wanted_title in tt)
                            or (tt and len(tt) > 3 and tt in q))
         artist_known = bool(wanted_artist or (aa and aa in q))
         artist_match = bool((wanted_artist and (aa == wanted_artist or wanted_artist in aa))
                             or (aa and aa in q))
-        is_bad = any(w in tt for w in bad_words) and not any(w in q for w in bad_words)
-        strong = title_match and (artist_match or not artist_known) and not is_bad
-        # v0.7.9: gravacao do artista ORIGINAL completa e viva vem
-        # primeiro; cover completo (titulo casa, artista difere) vem
-        # antes da previa oficial. Titulo do cover pode citar o
-        # artista original ("... - The Smiths" por Arif Project):
-        # isso NAO e o original -- original e pelo campo artista.
-        if is_full_song(t) and title_match and artist_match and not is_bad:
+        bad = is_bad_track(t, query)
+        strange = is_strange_track(t, query)
+        strong = title_match and (artist_match or not artist_known) and not bad
+        if bad:
+            return 5
+        # Original completa (campo artista, nao citacao no titulo).
+        if is_full_song(t) and title_match and artist_match and not strange:
             return 0
-        if is_full_song(t) and strong and not wanted_artist:
+        if is_full_song(t) and strong and not wanted_artist and not strange:
             return 0
-        if is_full_song(t) and (title_exact or title_match) and not is_bad:
-            return 1  # versao/cover/remix completa do titulo pedido
+        # Cover fiel completa antes da previa oficial.
+        if is_full_song(t) and title_match and not strange and faithful_cover(t):
+            return 1
+        # Previa oficial do artista certo antes de remix/homonima;
+        # previa de remix fica atras ate da homonima completa.
+        if t.preview and strange:
+            return 4
         if t.preview and strong:
             return 2
-        if is_full_song(t) and title_match and not is_bad:
+        if t.preview and artist_match:
+            return 2
+        # Remix estranho ou homonima: so se nao houver nada acima.
+        if is_full_song(t) and title_match:
             return 3
         if is_full_song(t):
             return 4
         return 5
-    # Referencia de duracao da faixa original (metadado Deezer da
-    # previa): versao completa com duracao parecida e/ou citando o
-    # artista no titulo ganha de homonima qualquer de mesmo titulo.
-    ref_duration = next((int(t.extra.get("full_duration") or 0) for t in ranked
-                         if t.preview and t.extra.get("full_duration")), 0) \
-        or int(canonical.get("duration") or 0)
     def version_bonus(t: Track) -> float:
         bonus = 0.0
         tt = norm(t.title)
-        # v0.7.6: pedido so com query -- faixa cujo titulo cobre as
-        # palavras do pedido (titulo + artista original, ex. cover
-        # "Chitaozinho e Xororo - Evidencias") ganha de homonima que
-        # so contem uma palavra ("...Las Evidencias que...").
         q_words = [w for w in q.split() if len(w) > 2]
         if q_words:
             bonus += 150.0 * sum(w in tt for w in q_words) / len(q_words)
-        if any(w in tt for w in bad_words) and not any(w in q for w in bad_words):
-            bonus -= 200.0  # guia/karaoke/instrumental nao e a musica
+        if is_bad_track(t, query):
+            bonus -= 250.0
+        if is_strange_track(t, query):
+            bonus -= 250.0  # remix estranho so no fim da fila
         if wanted_artist and wanted_artist in tt:
             bonus += 60
         if wanted_artist and norm(t.artist) == wanted_artist:
             bonus += 120  # artista original
-        if any(w in tt for w in ("cover", "remix")) and not (
+        if _has_marker(t.title, ("cover",)) and not (
                 wanted_artist and norm(t.artist) == wanted_artist):
-            bonus -= 15  # cover assumido perde para versao sem rotulo
-        if ref_duration and t.duration:
+            bonus -= 15
+        if ref_duration and t.duration and not t.preview:
             bonus -= min(80.0, abs(t.duration - ref_duration) / 3.0)
         return bonus
     ranked.sort(key=lambda t: (tier(t), -(t.score + version_bonus(t))))
@@ -1259,10 +1330,29 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         log.info("topo foi previa (%s); segunda passada completa por titulo", pv.label)
         extra = search_all(f"{pv.title} {pv.artist}".strip(), pv.title, pv.artist,
                            limit=limit, allow_preview=False)
-        # v0.7.12: so completa DO TITULO da previa assume o lugar
-        # dela; outra musica do mesmo artista nao rouba o pedido.
-        full = [t for t in extra if is_full_song(t)
-                and _name_match(pv.title, t.title)]
+        # v0.7.12/13: so completa DO TITULO da previa assume o
+        # lugar dela, e so se for original/cover fiel (cita o
+        # artista, se diz cover, ou duracao perto da original;
+        # titulo de uma palavra exige duracao quase identica).
+        # Remix estranho/homonima nao rouba o lugar da previa
+        # oficial do artista certo.
+        pv_ref = int(pv.extra.get("full_duration") or 0) or ref_duration
+        def assumes_preview(t: Track) -> bool:
+            if not _name_match(pv.title, t.title):
+                return False
+            if is_strange_track(t, query) or is_bad_track(t, query):
+                return False
+            if _name_match(pv.artist, t.artist):
+                return True
+            if norm(pv.artist) and norm(pv.artist) in norm(t.title):
+                return True
+            if _has_marker(t.title, ("cover", "versao", "acoustic", "acustico")):
+                return True
+            if pv_ref and t.duration:
+                tol = 8 if len(norm(pv.title).split()) <= 1 else max(20, pv_ref * 0.10)
+                return abs(t.duration - pv_ref) <= tol
+            return len(norm(pv.title).split()) > 1
+        full = [t for t in extra if is_full_song(t) and assumes_preview(t)]
         if full:
             return (full + ranked)[:limit]
     # v0.7.12: nada relevante nas fontes completas/previa do titulo
@@ -1367,6 +1457,12 @@ def random_track(genre: str = "", era: str = "", country: str = "", language: st
             relevant = [t for t in pool_tracks if relevance(t) >= max(1, best - 1)]
             if relevant:
                 pool_tracks = relevant
+    # v0.7.13: aleatoria nao vira remix estranho/guia se houver
+    # musica normal no bolo.
+    normal = [t for t in pool_tracks
+              if not is_strange_track(t) and not is_bad_track(t)]
+    if normal:
+        pool_tracks = normal
     # prefere duração típica de música quando houver escolha
     typical = [t for t in pool_tracks if t.duration and 90 <= t.duration <= 600]
     return random.choice(typical or pool_tracks)
@@ -1519,14 +1615,26 @@ def _queue_build(seed_title: str, seed_artist: str, genre: str = "") -> None:
         candidates: list[Track] = []
         if seed_artist:
             # Busca leve (search_all completo levava ~50s): Audius +
-            # Openverse pelo artista ja dao as proximas do mesmo estilo.
+            # Openverse pelo artista. v0.7.13: so fica quem e do
+            # artista ou cita o artista no titulo (cover) -- busca
+            # pelo titulo trazia homonima estranha sem relacao.
             jobs = [lambda: audius_search(seed_artist, 12),
-                    lambda: openverse_search(seed_artist, 10),
-                    lambda: audius_search(seed_title, 8)]
+                    lambda: openverse_search(seed_artist, 10)]
             candidates += [t for t in collect_jobs(jobs, timeout=15)
-                           if not t.preview and is_full_song(t)]
-        for _ in range(2):
-            rnd = random_track(genre=genre)
+                           if not t.preview and is_full_song(t)
+                           and (_name_match(seed_artist, t.artist)
+                                or norm(seed_artist) in norm(t.title))]
+        # Completar so com o genero da semente (do metadado canonico
+        # quando a faixa nao traz genero), nunca aleatoria qualquer.
+        genre_eff = genre or canonical_metadata(
+            f"{seed_title} {seed_artist}".strip()).get("genre", "")
+        if genre_eff:
+            for _ in range(3):
+                rnd = random_track(genre=genre_eff)
+                if rnd is not None:
+                    candidates.append(rnd)
+        if not candidates:
+            rnd = random_track()
             if rnd is not None:
                 candidates.append(rnd)
         # Mesmo artista primeiro; titulo parecido com o da semente
@@ -1537,10 +1645,22 @@ def _queue_build(seed_title: str, seed_artist: str, genre: str = "") -> None:
             candidates = [t for t in candidates
                           if not (norm(t.title) == norm(seed_artist)
                                   and not _name_match(seed_artist, t.artist))]
+        # v0.7.13: fila nao vira remix estranho/guia nem musica
+        # estranha sem relacao -- mesmo artista/citacao/genero
+        # primeiro, normal completa depois, estranha nunca (se
+        # sobrar alguma normal).
+        normal = [t for t in candidates
+                  if not is_strange_track(t) and not is_bad_track(t)]
+        if normal:
+            candidates = normal
         def queue_score(t: Track) -> float:
             score = 50.0 if seed_artist and _name_match(seed_artist, t.artist) else 0.0
-            if "cover" in norm(t.title):
-                score += 3
+            if seed_artist and norm(seed_artist) in norm(t.title):
+                score += 30.0  # cover que cita o artista da semente
+            if genre_eff and t.genre and norm(genre_eff) in norm(t.genre):
+                score += 20.0
+            if _has_marker(t.title, ("cover",)):
+                score -= 10.0
             if norm(seed_title) and norm(seed_title) in norm(t.title):
                 score -= 20
             return score
@@ -1904,6 +2024,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             spoken = (f"Só achei a prévia oficial de 30 segundos de {track.label}; "
                       "não é a música completa e vai sem letra, porque a prévia "
                       "começa no meio da música.")
+        elif is_strange_track(track, query):
+            spoken = (f"Só achei um remix completo de {track.title}, por "
+                      f"{track.artist}; não é a gravação original.")
         elif (wanted_artist and norm(wanted_artist) not in norm(track.artist)
               and norm(track.artist) not in norm(wanted_artist)):
             spoken = (f"Tocando uma versão completa de {track.title}, por {track.artist}; "
@@ -2343,12 +2466,200 @@ def _feed_ffmpeg(dl: TrackDownload, stdin: Any) -> None:
             pass
 
 
+
+# --------------------------------------------------------------------------- Spotify
+# v0.8.0 (Joao 16/12, Spotify Premium): modo HomeLyrics -- a musica
+# ORIGINAL toca no Spotify do celular e o Ivazildo mostra a letra
+# sincronizada na tela (cenas/bonequinhos v19). O servico consulta a
+# Web API (currently-playing + progresso), busca a letra no LRCLIB e
+# entrega o quadro pronto (anterior/atual/proxima) em /device/next
+# com action="spotify"; a placa so desenha, sem audio. Musica por voz
+# tem prioridade: comando pendente/lembrete vencem o quadro Spotify.
+# Credenciais SO em variaveis de ambiente no Render
+# (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) e o refresh token fica
+# no servidor (arquivo local ou SPOTIFY_REFRESH_TOKEN) -- nunca no
+# chat nem no GitHub. Login: abrir /spotify/login no celular.
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+SPOTIFY_REDIRECT_URI = os.getenv(
+    "SPOTIFY_REDIRECT_URI", f"{PUBLIC_BASE_URL}/spotify/callback").strip()
+SPOTIFY_TOKEN_FILE = Path(os.getenv(
+    "SPOTIFY_TOKEN_FILE", ROOT / "spotify_token.json"))
+_SPOTIFY_LOCK = threading.Lock()
+_SPOTIFY: dict[str, Any] = {
+    "access_token": "", "access_expires": 0.0,
+    "refresh_token": os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip(),
+    "oauth_state": "", "state_cache": None, "state_at": 0.0,
+    "lyrics_track_id": "", "lyrics_lines": [],
+    "last_error": None, "connected": False, "now": None,
+}
+if not _SPOTIFY["refresh_token"]:
+    try:
+        _SPOTIFY["refresh_token"] = str(
+            json.loads(SPOTIFY_TOKEN_FILE.read_text()).get("refresh_token") or "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _spotify_save_refresh(token: str) -> None:
+    _SPOTIFY["refresh_token"] = token
+    try:
+        SPOTIFY_TOKEN_FILE.write_text(json.dumps({"refresh_token": token}))
+        SPOTIFY_TOKEN_FILE.chmod(0o600)
+    except Exception:  # noqa: BLE001
+        log.warning("nao consegui guardar o refresh token do Spotify em arquivo")
+
+
+def _spotify_token_request(form: dict[str, str]) -> dict[str, Any]:
+    data = urllib.parse.urlencode(form).encode()
+    basic = base64.b64encode(
+        f"{SPOTIFY_CLIENT_ID}:{SPOTIFY_CLIENT_SECRET}".encode()).decode()
+    req = urllib.request.Request(
+        "https://accounts.spotify.com/api/token", data=data, method="POST",
+        headers={"Authorization": f"Basic {basic}",
+                 "Content-Type": "application/x-www-form-urlencoded",
+                 "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _spotify_access_token() -> str:
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET
+            and _SPOTIFY["refresh_token"]):
+        return ""
+    with _SPOTIFY_LOCK:
+        if _SPOTIFY["access_token"] and time.time() < _SPOTIFY["access_expires"] - 60:
+            return str(_SPOTIFY["access_token"])
+        try:
+            tok = _spotify_token_request({
+                "grant_type": "refresh_token",
+                "refresh_token": str(_SPOTIFY["refresh_token"])})
+        except Exception as exc:  # noqa: BLE001
+            _SPOTIFY["last_error"] = f"refresh: {type(exc).__name__}"
+            _SPOTIFY["connected"] = False
+            log.warning("Spotify refresh falhou: %s", type(exc).__name__)
+            return ""
+        _SPOTIFY["access_token"] = str(tok.get("access_token") or "")
+        _SPOTIFY["access_expires"] = time.time() + float(tok.get("expires_in") or 3600)
+        if tok.get("refresh_token"):
+            _spotify_save_refresh(str(tok["refresh_token"]))
+        _SPOTIFY["connected"] = bool(_SPOTIFY["access_token"])
+        _SPOTIFY["last_error"] = None
+        return str(_SPOTIFY["access_token"])
+
+
+def spotify_now_playing() -> dict[str, Any] | None:
+    """O que esta tocando na conta (cache 2s, progresso extrapolado)."""
+    token = _spotify_access_token()
+    if not token:
+        return None
+    now = time.time()
+    cached = _SPOTIFY["state_cache"]
+    if cached is not None and now - float(_SPOTIFY["state_at"]) < 2.0:
+        state = dict(cached)
+    else:
+        try:
+            req = urllib.request.Request(
+                "https://api.spotify.com/v1/me/player/currently-playing"
+                "?additional_types=track",
+                headers={"Authorization": f"Bearer {token}",
+                         "User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+            data = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                _SPOTIFY["access_token"] = ""
+                _SPOTIFY["access_expires"] = 0.0
+            _SPOTIFY["last_error"] = f"currently-playing HTTP {exc.code}"
+            return None
+        except Exception as exc:  # noqa: BLE001
+            _SPOTIFY["last_error"] = f"currently-playing: {type(exc).__name__}"
+            return None
+        item = data.get("item") or {}
+        if not item or item.get("type") not in (None, "track"):
+            state = {"is_playing": False}
+        else:
+            artists = ", ".join(str(a.get("name") or "")
+                                for a in item.get("artists") or [] if a.get("name"))
+            state = {
+                "is_playing": bool(data.get("is_playing")),
+                "track_id": str(item.get("id") or ""),
+                "title": str(item.get("name") or ""),
+                "artist": artists,
+                "duration_ms": int(item.get("duration_ms") or 0),
+                "progress_ms": int(data.get("progress_ms") or 0),
+            }
+        _SPOTIFY["state_cache"] = dict(state)
+        _SPOTIFY["state_at"] = now
+        _SPOTIFY["connected"] = True
+        _SPOTIFY["last_error"] = None
+    if state.get("is_playing"):
+        # Extrapola entre consultas: a placa recebe o progresso de
+        # agora, nao o de ate 2s atras (letra no tempo).
+        state["progress_ms"] = int(state.get("progress_ms") or 0) + int(
+            (now - float(_SPOTIFY["state_at"])) * 1000)
+    _SPOTIFY["now"] = (f"{state.get('title')} — {state.get('artist')}"
+                       if state.get("is_playing") else None)
+    return state
+
+
+def spotify_frame_command() -> dict[str, Any] | None:
+    """Quadro de letra do Spotify para a placa, ou None se pausado."""
+    state = spotify_now_playing()
+    if not state or not state.get("is_playing") or not state.get("title"):
+        return None
+    track_id = str(state.get("track_id") or "")
+    if track_id != _SPOTIFY["lyrics_track_id"]:
+        lines = fetch_synced_lyrics(
+            str(state["title"]), str(state.get("artist") or ""),
+            int(int(state.get("duration_ms") or 0) / 1000))
+        _SPOTIFY["lyrics_track_id"] = track_id
+        _SPOTIFY["lyrics_lines"] = lines
+        LAST_LYRICS.update({"track": f"{state['title']} — {state.get('artist')}",
+                            "lines": len(lines), "at": fmt_dt()})
+        log.info("SPOTIFY tocando: %s — %s (letra %s linhas)",
+                 state["title"], state.get("artist"), len(lines))
+    lines = _SPOTIFY["lyrics_lines"]
+    # +400 ms: latencia do poll/desenho, linha entra quando e cantada.
+    progress = int(state.get("progress_ms") or 0) + 400
+    idx = -1
+    for i, (ms, _text) in enumerate(lines):
+        if int(ms) <= progress:
+            idx = i
+        else:
+            break
+    previous = lines[idx - 1][1] if idx > 0 else ""
+    current = lines[idx][1] if idx >= 0 else ""
+    nxt = lines[idx + 1][1] if idx + 1 < len(lines) else ""
+    return {"action": "spotify", "id": track_id,
+            "title": f"{state['title']} — {state.get('artist')}",
+            "previous": previous, "current": current, "next": nxt,
+            "progress_ms": progress,
+            "duration_ms": int(state.get("duration_ms") or 0),
+            "lyrics_lines": len(lines)}
+
+
+def spotify_status() -> dict[str, Any]:
+    return {"configured": bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET),
+            "connected": bool(_SPOTIFY["refresh_token"]),
+            "now_playing": _SPOTIFY["now"],
+            "last_error": _SPOTIFY["last_error"],
+            "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
+
+
 # --------------------------------------------------------------------------- transporte
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/device/next":
             self._device_next()
+            return
+        if parsed.path == "/spotify/login":
+            self._spotify_login()
+            return
+        if parsed.path == "/spotify/callback":
+            self._spotify_callback(parsed)
             return
         if parsed.path.startswith("/lyrics/"):
             self._lyrics(parsed.path[len("/lyrics/"):].strip("/"))
@@ -2363,6 +2674,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                            "last_command": LAST_COMMAND,
                            "last_play": LAST_PLAY,
                            "queue_next": [t.label for t in PLAY_QUEUE["tracks"][:3]],
+                           "spotify": spotify_status(),
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2385,6 +2697,13 @@ class HealthHandler(BaseHTTPRequestHandler):
             command = next_queue_command()
         if not command:
             command = take_due_reminder_command()
+        if not command:
+            # Modo Spotify (v0.8.0): quadro de letra do que toca no
+            # celular. Voz/lembrete vencem; pausado = spotify_stop so
+            # para quem ja esta no modo (?spotify=1), senao {}.
+            command = spotify_frame_command()
+            if not command and params.get("spotify"):
+                command = {"action": "spotify_stop"}
         if command:
             LAST_COMMAND.update({
                 "title": command.get("title"),
@@ -2400,6 +2719,72 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+    def _spotify_page(self, title: str, text: str, status: int = 200) -> None:
+        body = (f"<!doctype html><html lang='pt-BR'><meta charset='utf-8'>"
+                f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                f"<title>{html.escape(title)}</title>"
+                f"<body style='font-family:sans-serif;background:#000;color:#fff;"
+                f"text-align:center;padding:40px 20px'>"
+                f"<h1>{html.escape(title)}</h1><p>{html.escape(text)}</p>"
+                f"</body></html>").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _spotify_login(self) -> None:
+        if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+            self._spotify_page(
+                "Falta configurar",
+                "Cadastre SPOTIFY_CLIENT_ID e SPOTIFY_CLIENT_SECRET nas "
+                "variaveis do Render e tente de novo.", 503)
+            return
+        state = uuid.uuid4().hex
+        _SPOTIFY["oauth_state"] = state
+        url = qs("https://accounts.spotify.com/authorize", {
+            "client_id": SPOTIFY_CLIENT_ID, "response_type": "code",
+            "redirect_uri": SPOTIFY_REDIRECT_URI, "state": state,
+            "scope": "user-read-currently-playing user-read-playback-state"})
+        self.send_response(302)
+        self.send_header("Location", url)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _spotify_callback(self, parsed) -> None:
+        params = urllib.parse.parse_qs(parsed.query)
+        code = (params.get("code") or [""])[0]
+        state = (params.get("state") or [""])[0]
+        if not code or not state or state != _SPOTIFY.get("oauth_state"):
+            self._spotify_page("Nao deu certo",
+                               "Autorizacao cancelada ou expirada. "
+                               "Abra /spotify/login de novo.", 400)
+            return
+        _SPOTIFY["oauth_state"] = ""
+        try:
+            tok = _spotify_token_request({
+                "grant_type": "authorization_code", "code": code,
+                "redirect_uri": SPOTIFY_REDIRECT_URI})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Spotify callback falhou: %s", type(exc).__name__)
+            self._spotify_page("Nao deu certo",
+                               "O Spotify recusou a autorizacao. Confira o "
+                               "Redirect URI do app e tente de novo.", 502)
+            return
+        if tok.get("refresh_token"):
+            _spotify_save_refresh(str(tok["refresh_token"]))
+        _SPOTIFY["access_token"] = str(tok.get("access_token") or "")
+        _SPOTIFY["access_expires"] = time.time() + float(tok.get("expires_in") or 3600)
+        _SPOTIFY["connected"] = True
+        _SPOTIFY["state_cache"] = None
+        log.info("SPOTIFY autorizado pelo Joao (refresh guardado no servidor)")
+        self._spotify_page(
+            "Pronto! Spotify ligado",
+            "Agora toque uma musica no Spotify do celular: o Ivazildo "
+            "mostra a letra sincronizada na tela sozinho.")
 
     def _lyrics(self, play_id: str) -> None:
         """Linhas sincronizadas [ms, texto]; [] quando nao ha letra."""
