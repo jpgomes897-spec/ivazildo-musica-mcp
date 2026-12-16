@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.8"
+VERSION = "0.7.11"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -88,7 +88,14 @@ def fmt_dt(dt: datetime | None = None) -> str:
 def norm(text: str) -> str:
     text = unicodedata.normalize("NFKD", text or "")
     text = "".join(c for c in text if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    text = text.lower().replace("'", "")
+    # v0.7.9: contracoes casam com a forma longa ("There's a light"
+    # == "There is a light") no ranking e na letra.
+    for short, long_ in (("theres", "there is"), ("dont", "do not"),
+                         ("cant", "can not"), ("wont", "will not"),
+                         ("aint", "is not"), ("im", "i am")):
+        text = re.sub(rf"\b{short}\b", long_, text)
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
 def clean_text(text: str, limit: int = 500) -> str:
@@ -169,17 +176,30 @@ def registered_track(url: str) -> Track | None:
 PLAY_REGISTRY: dict[str, dict[str, Any]] = {}
 
 
-def register_play(track: Track) -> str:
+def register_play(track: Track, fallbacks: list[Track] | None = None) -> str:
     play_id = hashlib.sha256(track.url.encode()).hexdigest()[:12]
+    fallbacks = [t for t in (fallbacks or []) if t.url != track.url][:3]
     with REGISTRY_LOCK:
-        PLAY_REGISTRY[play_id] = {"track": track, "expires": time.time() + 3600}
+        PLAY_REGISTRY[play_id] = {"track": track, "fallbacks": fallbacks,
+                                  "expires": time.time() + 3600}
         for key in [k for k, v in PLAY_REGISTRY.items() if v["expires"] < time.time()]:
             PLAY_REGISTRY.pop(key, None)
-    try:
-        start_download(track)  # download progressivo ja no pedido (v0.7.8)
-    except Exception:  # noqa: BLE001 - nunca atrasar o anuncio
-        log.exception("start_download falhou no register_play")
+    # v0.7.10: aquece o download da escolhida E das reservas ja no
+    # pedido -- se a escolhida falhar no /play, a reserva ja esta
+    # baixando/baixada e o primeiro byte sai dentro do timeout da
+    # placa, em vez de voltar pro relogio sem tocar.
+    for candidate in [track, *fallbacks]:
+        try:
+            start_download(candidate)
+        except Exception:  # noqa: BLE001 - nunca atrasar o anuncio
+            log.exception("start_download falhou no register_play")
     return play_id
+
+
+def play_fallbacks(play_id: str) -> list[Track]:
+    with REGISTRY_LOCK:
+        item = PLAY_REGISTRY.get(play_id)
+        return list(item.get("fallbacks") or []) if item else []
 
 
 def play_track(play_id: str) -> Track | None:
@@ -199,7 +219,9 @@ def play_track(play_id: str) -> Track | None:
 LYRICS_REGISTRY: dict[str, dict[str, Any]] = {}
 # Diagnostico visivel no endpoint raiz (sem pedir logs ao Joao):
 # ultima busca de letra e ultimo comando entregue a placa.
-LAST_LYRICS: dict[str, Any] = {"track": None, "lines": None, "error": None, "at": None}
+LAST_LYRICS: dict[str, Any] = {"track": None, "lines": None, "error": None, "at": None,
+                               "sync_scale": None, "lyrics_duration": None,
+                               "track_duration": None}
 LAST_COMMAND: dict[str, Any] = {"title": None, "lyrics_lines": None, "at": None}
 LAST_PLAY: dict[str, Any] = {"title": None, "duration_expected": None,
                              "origin_bytes": None, "sent_bytes": None,
@@ -288,6 +310,7 @@ def fetch_synced_lyrics(title: str, artist: str = "", duration: int = 0) -> list
             LAST_LYRICS["error"] = f"lrclib search: {type(exc).__name__}: {exc}"[:160]
     best: list[list[Any]] = []
     best_score = -1.0
+    best_duration = 0.0
     for cand in candidates[:30]:
         lines = parse_lrc(str(cand.get("syncedLyrics") or ""))
         if len(lines) < 3:
@@ -308,10 +331,30 @@ def fetch_synced_lyrics(title: str, artist: str = "", duration: int = 0) -> list
         cand_duration = float(cand.get("duration") or 0)
         if duration and cand_duration:
             diff = abs(cand_duration - duration)
-            score += 2.0 if diff <= 5 else 1.0 if diff <= 15 else 0.5 if diff <= 30 else -1.0 if diff > 90 else 0.0
+            # v0.7.9: duracao pesa mais -- entre letras homonimas, a
+            # de duracao igual a da faixa tocada e a que sincroniza.
+            score += 3.0 if diff <= 3 else 2.0 if diff <= 8 else 1.0 if diff <= 20 else -2.0 if diff > 45 else 0.0
         if score > best_score:
-            best, best_score = lines, score
+            best, best_score, best_duration = lines, score, cand_duration
     result = best if best_score >= 1.5 else []
+    if result and duration and best_duration and abs(best_duration - duration) >= 2:
+        # v0.7.9 (Joao 16/12: "letra meio atrasada" no cover dos
+        # Smiths): cover/versao costuma ter andamento/intro um pouco
+        # diferente do original (Smiths: cover 240s x original 244s);
+        # sem ajuste a letra atrasa progressivamente (~1,8s no meio,
+        # ~3,5s no fim). Escala os tempos pela razao de duracoes.
+        # Tempo Perdido (302x302) e Cry (257x257): razao ~1, sem
+        # mudanca. Fora de 0.97-1.03 nao escala: diferenca grande
+        # e estrutura/intro outra (ex.: Evidencias 302x280), e
+        # escalar pioraria em vez de corrigir o andamento.
+        scale = duration / best_duration
+        if 0.97 <= scale <= 1.03:
+            result = [[max(0, int(round(ms * scale))), text] for ms, text in result]
+            LAST_LYRICS.update({"sync_scale": round(scale, 4),
+                                "lyrics_duration": best_duration,
+                                "track_duration": duration})
+            log.info("LETRA escalada x%.4f (faixa %ss x letra %ss)",
+                     scale, duration, best_duration)
     if result:
         _LYRICS_CACHE[cache_key] = [list(ln) for ln in result]
     return result
@@ -397,6 +440,8 @@ def start_lyrics_fetch(play_id: str, track: Track, wanted_title: str = "",
     placa, LRCLIB lento no Render = letra vazia). Agora o comando
     so sai com a letra pronta e as linhas vao embutidas nele.
     """
+    LAST_LYRICS.update({"sync_scale": None, "lyrics_duration": None,
+                        "track_duration": int(track.duration or 0) or None})
     try:
         lines = fetch_lyrics_for(track, wanted_title, wanted_artist, query)
     except Exception as exc:  # nunca derrubar o servico por letra
@@ -665,7 +710,7 @@ def take_due_reminder_command(now_ts: float | None = None) -> dict[str, Any] | N
         audio_path = synthesize_reminder_audio(reminder)
     track = Track(title=f"Lembrete: {reminder.get('text')}", artist="", url=audio_path,
                   source="Lembrete falado", mime_type="audio/mpeg" if audio_path.endswith(".mp3") else "audio/wav")
-    play_id = register_play(track)
+    play_id = register_play(track, fallbacks)
     log.info("LEMBRETE VENCIDO entregue a placa id=%s texto=%s", reminder.get("id"), reminder.get("text"))
     return {"action": "play", "id": play_id, "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
             "title": clean_text(track.title, 60), "format": "opus"}
@@ -938,11 +983,59 @@ def openverse_search(query: str, limit: int = 10) -> list[Track]:
     return out
 
 
+_CANONICAL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def canonical_metadata(query: str) -> dict[str, Any]:
+    """Titulo/artista/duracao da gravacao ORIGINAL (metadado iTunes).
+
+    v0.7.9 (Joao 16/12: "so esta achando cover dos Smiths"): em
+    producao o modelo manda so query, sem title/artist -- sem saber
+    quem e o artista original, o ranking nao distinguia gravacao
+    original de cover e o anuncio nem sempre avisava. So metadado
+    (busca publica); o audio continua vindo das fontes legais.
+    Valida que titulo+artista casam com as palavras do pedido.
+    """
+    key = norm(query)
+    if not key:
+        return {}
+    if key in _CANONICAL_CACHE:
+        return dict(_CANONICAL_CACHE[key])
+    result: dict[str, Any] = {}
+    try:
+        data = http_json(qs("https://itunes.apple.com/search",
+                            {"term": query, "media": "music", "limit": 5}),
+                         timeout=8)
+        q_words = {w for w in key.split() if len(w) > 2}
+        best, best_cov = None, 0.0
+        for item in data.get("results", []):
+            t, a = item.get("trackName") or "", item.get("artistName") or ""
+            if not t or not a or "live" in norm(t) and "live" not in key:
+                continue
+            words = {w for w in norm(f"{t} {a}").split() if len(w) > 2}
+            cov = len(q_words & words) / max(1, len(q_words))
+            if cov > best_cov:
+                best, best_cov = item, cov
+        if best is not None and best_cov >= 0.6:
+            result = {"title": best.get("trackName") or "",
+                      "artist": best.get("artistName") or "",
+                      "duration": int(round((best.get("trackTimeMillis") or 0) / 1000))}
+    except Exception as exc:  # noqa: BLE001 - metadado e bonus, nao trava
+        log.warning("canonical_metadata falhou: %s", exc)
+    _CANONICAL_CACHE[key] = dict(result)
+    return result
+
+
 def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                allow_preview: bool = True) -> list[Track]:
     # v0.7.4: varias variantes por fonte. Busca so "titulo artista"
     # perdia versoes completas que aparecem buscando so o titulo
     # (ex.: "Tempo Perdido" completa no Audius) ou so o artista.
+    canonical = {}
+    if not title or not artist:
+        canonical = canonical_metadata(query)
+        title = title or canonical.get("title", "")
+        artist = artist or canonical.get("artist", "")
     variants = []
     for v in (query, title, f"{artist} {title}".strip(), f"{title} {artist}".strip()):
         v = clean_text(v, 120)
@@ -964,7 +1057,7 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
     jobs = [lambda: own_music(query)]
     for v in variants[:6]:
         jobs.append(lambda v=v: audius_search(v, 10))
-    for v in variants[:3]:
+    for v in variants[:4]:
         jobs.append(lambda v=v: openverse_search(v, 10))
     jobs.append(lambda: jamendo_search(query, limit=10))
     if title:
@@ -1012,9 +1105,16 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                             or (aa and aa in q))
         is_bad = any(w in tt for w in bad_words) and not any(w in q for w in bad_words)
         strong = title_match and (artist_match or not artist_known) and not is_bad
-        if is_full_song(t) and strong:
+        # v0.7.9: gravacao do artista ORIGINAL completa e viva vem
+        # primeiro; cover completo (titulo casa, artista difere) vem
+        # antes da previa oficial. Titulo do cover pode citar o
+        # artista original ("... - The Smiths" por Arif Project):
+        # isso NAO e o original -- original e pelo campo artista.
+        if is_full_song(t) and title_match and artist_match and not is_bad:
             return 0
-        if is_full_song(t) and title_exact and not is_bad:
+        if is_full_song(t) and strong and not wanted_artist:
+            return 0
+        if is_full_song(t) and (title_exact or title_match) and not is_bad:
             return 1  # versao/cover/remix completa do titulo pedido
         if t.preview and strong:
             return 2
@@ -1027,7 +1127,8 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
     # previa): versao completa com duracao parecida e/ou citando o
     # artista no titulo ganha de homonima qualquer de mesmo titulo.
     ref_duration = next((int(t.extra.get("full_duration") or 0) for t in ranked
-                         if t.preview and t.extra.get("full_duration")), 0)
+                         if t.preview and t.extra.get("full_duration")), 0) \
+        or int(canonical.get("duration") or 0)
     def version_bonus(t: Track) -> float:
         bonus = 0.0
         tt = norm(t.title)
@@ -1042,8 +1143,11 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
             bonus -= 200.0  # guia/karaoke/instrumental nao e a musica
         if wanted_artist and wanted_artist in tt:
             bonus += 60
-        if any(w in tt for w in ("cover", "remix")):
-            bonus += 25
+        if wanted_artist and norm(t.artist) == wanted_artist:
+            bonus += 120  # artista original
+        if any(w in tt for w in ("cover", "remix")) and not (
+                wanted_artist and norm(t.artist) == wanted_artist):
+            bonus -= 15  # cover assumido perde para versao sem rotulo
         if ref_duration and t.duration:
             bonus -= min(80.0, abs(t.duration - ref_duration) / 3.0)
         return bonus
@@ -1186,53 +1290,72 @@ def probe_track_alive(track: Track, timeout: float = 4.0) -> bool:
     Catalogo as vezes lista faixa cujo stream morreu (404): anunciar e
     so descobrir no /play faz a placa voltar pro relogio sem tocar.
     GET com Range pequeno; arquivo local nao precisa de sonda.
+    v0.7.10: alguns servidores recusam Range (403/405/416) mas servem
+    o arquivo -- retenta sem Range antes de declarar morta, para nao
+    descartar candidata boa nem escolher morta por falso negativo.
     """
     if not track.url.startswith(("http://", "https://")):
         return True
-    req = urllib.request.Request(track.url, headers={
-        "User-Agent": USER_AGENT, "Range": "bytes=0-2047",
-        "Accept-Encoding": "identity"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            ctype = (resp.headers.get_content_type() or "").lower()
-            if status not in (200, 206):
-                return False
-            if ctype.startswith(("application/json", "text/")):
-                return False
-            return len(resp.read(2048)) > 0
-    except Exception as exc:  # noqa: BLE001
-        log.warning("sonda: faixa morta %s (%s): %s", track.label, track.source, exc)
-        return False
+    for use_range in (True, False):
+        headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+        if use_range:
+            headers["Range"] = "bytes=0-2047"
+        req = urllib.request.Request(track.url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get_content_type() or "").lower()
+                if status not in (200, 206):
+                    continue
+                if ctype.startswith(("application/json", "text/")):
+                    return False
+                return len(resp.read(2048)) > 0
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None)
+            if use_range and code in (403, 405, 416):
+                continue  # tenta sem Range
+            log.warning("sonda: faixa morta %s (%s): %s", track.label, track.source, exc)
+            return False
+    return False
+
+
+def alive_tracks(tracks: list[Track], max_probe: int = 8) -> list[Track]:
+    """Candidatas com stream vivo, na ordem do ranking (v0.7.10).
+
+    Sondas em paralelo. A primeira toca; as seguintes viram reservas
+    no /play -- se a escolhida falhar antes do primeiro byte, a
+    proxima viva assume sem a placa voltar pro relogio.
+    """
+    candidates = tracks[:max_probe]
+    if not candidates:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        futures = [pool.submit(probe_track_alive, t) for t in candidates]
+        alive = []
+        for track, fut in zip(candidates, futures):
+            try:
+                if fut.result(timeout=7):
+                    alive.append(track)
+            except Exception:  # noqa: BLE001
+                continue
+    if alive and alive[0] is not tracks[0]:
+        log.info("sonda: %s morta; usando %s", tracks[0].label, alive[0].label)
+    return alive
 
 
 def choose_alive_track(tracks: list[Track], max_probe: int = 8) -> Track | None:
-    """Primeira candidata (na ordem do ranking) com stream vivo.
-
-    Sondas em paralelo para nao atrasar o anuncio; se todas falharem,
-    devolve a primeira mesmo assim (sonda pode dar falso negativo).
-    """
     if not tracks:
         return None
-    candidates = tracks[:max_probe]
-    if len(candidates) == 1:
-        return candidates[0] if probe_track_alive(candidates[0]) else candidates[0]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
-        futures = [pool.submit(probe_track_alive, t) for t in candidates]
-        for track, fut in zip(candidates, futures):
-            try:
-                if fut.result(timeout=6):
-                    if track is not tracks[0]:
-                        log.info("sonda: %s morta; usando %s", tracks[0].label, track.label)
-                    return track
-            except Exception:  # noqa: BLE001
-                continue
+    alive = alive_tracks(tracks, max_probe)
+    if alive:
+        return alive[0]
     log.warning("sonda: nenhuma candidata respondeu; usando a primeira")
     return tracks[0]
 
 
 def play_result(track: Track, spoken: str, wanted_title: str = "",
-                wanted_artist: str = "", query: str = "") -> dict[str, Any]:
+                wanted_artist: str = "", query: str = "",
+                fallbacks: list[Track] | None = None) -> dict[str, Any]:
     """Registra comando pendente; a placa busca e toca sozinha.
 
     A nuvem oficial não chama resources/read nem o modelo chama
@@ -1257,6 +1380,112 @@ def play_result(track: Track, spoken: str, wanted_title: str = "",
              play_id, track.source)
     return {"content": [{"type": "text", "text": clean_text(spoken, 160)}],
             "isError": False}
+
+
+# --------------------------------------------------------------------------- fila continua
+# v0.7.11 (Joao 2026-12-16: "tocar uma musica atras da outra sem
+# parar"): ao terminar naturalmente, a placa (firmware v19) faz um
+# poll ?finished=1 e recebe a proxima da fila -- mesmo artista/estilo
+# ou aleatoria completa -- com letra propria, sem voltar pro relogio.
+# BOOT/wake-word: poll ?stopped=1 limpa a fila. Voz "para": stop_music
+# limpa a fila. Sem polling durante a musica (competia com o audio).
+QUEUE_LOCK = threading.Lock()
+PLAY_QUEUE: dict[str, Any] = {"tracks": [], "seed_title": "", "seed_artist": "",
+                              "genre": "", "played": set()}
+
+
+def _queue_build(seed_title: str, seed_artist: str, genre: str = "") -> None:
+    """Monta a fila em segundo plano (nunca atrasa o anuncio)."""
+    try:
+        candidates: list[Track] = []
+        if seed_artist:
+            # Busca leve (search_all completo levava ~50s): Audius +
+            # Openverse pelo artista ja dao as proximas do mesmo estilo.
+            jobs = [lambda: audius_search(seed_artist, 12),
+                    lambda: openverse_search(seed_artist, 10),
+                    lambda: audius_search(seed_title, 8)]
+            candidates += [t for t in collect_jobs(jobs, timeout=15)
+                           if not t.preview and is_full_song(t)]
+        for _ in range(2):
+            rnd = random_track(genre=genre)
+            if rnd is not None:
+                candidates.append(rnd)
+        # Mesmo artista primeiro; titulo parecido com o da semente
+        # (outra versao da mesma musica) por ultimo.
+        artist_words = {w for w in norm(seed_artist).split() if len(w) > 2}
+        def queue_score(t: Track) -> float:
+            label = norm(t.label)
+            score = 10.0 * len(artist_words & set(label.split()))
+            if "cover" in label:
+                score += 3
+            if norm(seed_title) and norm(seed_title) in norm(t.title):
+                score -= 20
+            return score
+        candidates.sort(key=queue_score, reverse=True)
+        seen: set[str] = set()
+        alive: list[Track] = []
+        for track in alive_tracks(candidates, max_probe=8):
+            key = norm(track.title)
+            if not key or key in seen or key == norm(seed_title):
+                continue
+            seen.add(key)
+            alive.append(track)
+            if len(alive) >= 10:
+                break
+        with QUEUE_LOCK:
+            played = PLAY_QUEUE["played"]
+            PLAY_QUEUE["tracks"] = [t for t in alive if norm(t.title) not in played]
+            PLAY_QUEUE.update({"seed_title": seed_title,
+                               "seed_artist": seed_artist, "genre": genre})
+        log.info("fila continua: %s musicas apos %s", len(PLAY_QUEUE["tracks"]), seed_title)
+        for track in PLAY_QUEUE["tracks"][:3]:
+            try:
+                start_download(track)  # aquece as proximas
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        log.exception("fila continua: falha ao montar")
+
+
+def start_queue(seed_title: str, seed_artist: str, genre: str = "") -> None:
+    with QUEUE_LOCK:
+        PLAY_QUEUE["played"] = {norm(seed_title)}
+        PLAY_QUEUE["tracks"] = []
+    threading.Thread(target=_queue_build, args=(seed_title, seed_artist, genre),
+                     name="queue-build", daemon=True).start()
+
+
+def clear_queue() -> None:
+    with QUEUE_LOCK:
+        PLAY_QUEUE["tracks"] = []
+        PLAY_QUEUE["played"] = set()
+
+
+def next_queue_command() -> dict[str, Any] | None:
+    """Proxima musica da fila como comando play (com letra)."""
+    with QUEUE_LOCK:
+        tracks = PLAY_QUEUE["tracks"]
+        if not tracks:
+            return None
+        track = tracks.pop(0)
+        fallbacks = [t for t in tracks if not t.preview][:3]
+        PLAY_QUEUE["played"].add(norm(track.title))
+        remaining = len(tracks)
+        seed = (PLAY_QUEUE["seed_title"], PLAY_QUEUE["seed_artist"], PLAY_QUEUE["genre"])
+    if remaining < 3:
+        threading.Thread(target=_queue_build, args=seed,
+                         name="queue-refill", daemon=True).start()
+    register_track(track)
+    play_id = register_play(track, fallbacks)
+    lyrics_lines = start_lyrics_fetch(play_id, track, track.title, track.artist,
+                                      f"{track.title} {track.artist}")
+    log.info("fila continua: proxima %s (restam %s)", track.label, remaining)
+    return {"action": "play", "id": play_id,
+            "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
+            "lyrics_url": f"{PUBLIC_BASE_URL}/lyrics/{play_id}",
+            "lyrics_lines": lyrics_lines[:80],
+            "title": clean_text(track.label, 60),
+            "format": track_format(track)}
 
 
 def text_result(text: str, structured: dict[str, Any] | None = None, error: bool = False) -> dict[str, Any]:
@@ -1507,27 +1736,43 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 if not retry:
                     break
                 track = retry
+            start_queue(track.title, track.artist, track.genre)
             return play_result(track, f"Tocando {track.label}, música completa.")
         allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
-        tracks = search_all(query, str(args.get("title") or ""), str(args.get("artist") or ""),
+        wanted_title = str(args.get("title") or "")
+        wanted_artist = str(args.get("artist") or "")
+        if not wanted_title or not wanted_artist:
+            canonical = canonical_metadata(query)
+            wanted_title = wanted_title or canonical.get("title", "")
+            wanted_artist = wanted_artist or canonical.get("artist", "")
+        tracks = search_all(query, wanted_title, wanted_artist,
                             limit=8, allow_preview=allow_preview)
         if not tracks:
             return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
-        track = choose_alive_track(tracks) or tracks[0]
+        alive = alive_tracks(tracks)
+        track = alive[0] if alive else tracks[0]
+        # Reservas completas vivas: se a escolhida falhar no /play,
+        # a proxima assume (v0.7.10). Preview nao vira reserva de
+        # completa (anuncio/letra nao bateriam).
+        fallbacks = [t for t in alive[1:] if not t.preview][:3] \
+            if not track.preview else []
         if track.preview:
             spoken = (f"Só achei a prévia oficial de 30 segundos de {track.label}; "
                       "não é a música completa e vai sem letra, porque a prévia "
                       "começa no meio da música.")
-        elif (args.get("artist") and norm(str(args["artist"])) not in norm(track.artist)
-              and norm(track.artist) not in norm(str(args["artist"]))):
+        elif (wanted_artist and norm(wanted_artist) not in norm(track.artist)
+              and norm(track.artist) not in norm(wanted_artist)):
             spoken = (f"Tocando uma versão completa de {track.title}, por {track.artist}; "
                       "não é a gravação original, mas é a música inteira.")
         elif any(w in norm(track.title) for w in ("cover", "remix")):
             spoken = f"Tocando {track.label}, versão completa, música inteira."
         else:
             spoken = f"Tocando {track.label}, música completa."
-        return play_result(track, spoken, str(args.get("title") or ""),
-                           str(args.get("artist") or ""), query)
+        if not track.preview:
+            start_queue(wanted_title or track.title,
+                        wanted_artist or track.artist, track.genre)
+        return play_result(track, spoken, wanted_title, wanted_artist, query,
+                           fallbacks=fallbacks)
     if name == "search_song":
         query = str(args.get("query") or "")
         tracks = search_all(query, limit=int(args.get("limit") or 8))
@@ -1553,6 +1798,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not retry:
                 break
             track = retry
+        start_queue(track.title, track.artist, track.genre)
         return play_result(track, f"Tocando {track.label}, música completa.")
     if name == "play_radio":
         category = str(args.get("category") or "hits atuais")
@@ -1570,6 +1816,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return text_result(f"Não encontrei uma rádio pública de {category} agora.", error=True)
         return play_result(track, f"Tocando {track.title}, rádio ao vivo.")
     if name == "stop_music":
+        clear_queue()
         set_pending_command({"action": "stop"})
         log.info("stop_music registrou comando de parada; aguardando a placa buscar em /device/next")
         return text_result("Parei a música.")
@@ -1971,6 +2218,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                            "last_lyrics": LAST_LYRICS,
                            "last_command": LAST_COMMAND,
                            "last_play": LAST_PLAY,
+                           "queue_next": [t.label for t in PLAY_QUEUE["tracks"][:3]],
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1979,8 +2227,20 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _device_next(self) -> None:
-        """Comando pendente para a placa (polling do firmware, consome 1x)."""
-        command = take_pending_command() or take_due_reminder_command()
+        """Comando pendente para a placa (polling do firmware, consome 1x).
+
+        ?finished=1 (fim natural, firmware v19): entrega a proxima da
+        fila continua. ?stopped=1 (BOOT/wake-word): limpa a fila.
+        """
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if params.get("stopped"):
+            clear_queue()
+            log.info("fila continua limpa (parada manual na placa)")
+        command = take_pending_command()
+        if not command and params.get("finished"):
+            command = next_queue_command()
+        if not command:
+            command = take_due_reminder_command()
         if command:
             LAST_COMMAND.update({
                 "title": command.get("title"),
@@ -2009,6 +2269,86 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _try_stream(self, exe: str, track: Track, budget: float):
+        """Tenta comecar a transcodificar; devolve (proc, first, dl,
+        mode, err_file) ou None se nao saiu audio dentro do orcamento.
+
+        v0.7.10: orcamento curto por candidata -- a placa desiste em
+        5s (kHttpTimeoutMs) e volta pro relogio; falhar rapido aqui
+        permite tentar a proxima reserva viva ainda dentro do prazo.
+        """
+        deadline = time.time() + budget
+        dl = start_download(track)
+        if dl is not None and dl.done.is_set() and dl.failed and dl.downloaded < 50_000:
+            log.warning("download ja falhou (%s); pulando candidata", track.label)
+            return None
+        cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        feeder_dl: TrackDownload | None = None
+        mode = "direto"
+        if dl is not None:
+            url_path = urllib.parse.urlparse(track.url).path.lower()
+            if url_path.endswith((".m4a", ".mp4")) or "mp4" in (track.mime_type or ""):
+                # Container que precisa de seek: espera baixar, mas
+                # pouco -- o resto do orcamento e do primeiro byte.
+                dl.done.wait(timeout=min(1.5, max(0.2, deadline - time.time() - 1.0)))
+            elif not dl.complete:
+                dl.wait_bytes(65536, timeout=min(1.0, max(0.2, deadline - time.time() - 1.0)))
+            if dl.done.is_set() and dl.failed and dl.downloaded < 50_000:
+                log.warning("download falhou (%s); pulando candidata", track.label)
+                return None
+            if dl.complete:
+                cmd += ["-i", str(dl.final)]
+                mode = "cache"
+            else:
+                cmd += ["-probesize", "65536", "-analyzeduration", "500000",
+                        "-i", "pipe:0"]
+                feeder_dl = dl
+                mode = "progressivo"
+        else:
+            if track.url.startswith(("http://", "https://")):
+                cmd += ["-user_agent", USER_AGENT,
+                        "-reconnect", "1", "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5",
+                        "-rw_timeout", "8000000"]
+            cmd += ["-i", track.url]
+        cmd += ["-vn", "-ac", "1", "-ar", "24000",
+                "-c:a", "libopus", "-b:a", "40k", "-frame_duration", "60",
+                "-application", "audio", "-f", "ogg", "pipe:1"]
+        err_file = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if feeder_dl is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=err_file)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("ffmpeg falhou (%s): %s", track.label, exc)
+            err_file.close()
+            return None
+        if feeder_dl is not None:
+            threading.Thread(target=_feed_ffmpeg, args=(feeder_dl, proc.stdin),
+                             name=f"feed-{track.label[:20]}", daemon=True).start()
+        assert proc.stdout is not None
+        import select as _select
+        first = b""
+        while time.time() < deadline:
+            ready, _, _ = _select.select([proc.stdout], [], [], 0.2)
+            if ready:
+                first = proc.stdout.read1(8192)
+                break
+            if proc.poll() is not None:
+                break
+            if dl is not None and dl.done.is_set() and dl.failed and dl.downloaded < 50_000:
+                break
+        if not first:
+            err_file.seek(0)
+            err = err_file.read().decode(errors="replace")[-300:]
+            proc.kill()
+            log.warning("candidata sem audio em %.1fs (%s): %s",
+                        budget, track.label, err.strip())
+            err_file.close()
+            return None
+        return proc, first, dl, mode, err_file
+
     def _proxy_play(self, play_id: str) -> None:
         """Entrega Ogg-Opus mono 24 kHz transcodificado em streaming.
 
@@ -2018,6 +2358,11 @@ class HealthHandler(BaseHTTPRequestHandler):
         (primeiro byte em ~1-2s, dentro do timeout de 5s da placa, sem
         a conexao lenta com a origem que cortava no meio). Radio/local:
         streaming direto com reconnect.
+        v0.7.10 (Joao 16/12: "as outras musicas as vezes ele fecha e
+        volta para o relogio"): se a escolhida nao produzir audio
+        rapido, tenta as reservas vivas (download ja aquecido) dentro
+        do prazo da placa, em vez de devolver erro e ela voltar pro
+        relogio sem tocar nada.
         """
         t_start = time.time()
         track = play_track(play_id)
@@ -2027,90 +2372,51 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"play id expirado; peca a musica de novo")
             return
-        log.info("PLACA PEDIU AUDIO /play/%s titulo=%s fonte=%s (transcodificando opus)",
-                 play_id, track.label, track.source)
         exe = ffmpeg_exe()
         if not exe:
             log.error("ffmpeg nao encontrado; instale imageio-ffmpeg")
             self.send_response(502)
             self.end_headers()
             return
-        dl = start_download(track)
-        cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
-        feeder_dl: TrackDownload | None = None
-        mode = "direto"
-        if dl is not None:
-            # Container que precisa de seek (m4a/mp4): espera baixar,
-            # mas no maximo ~3,5s para nao estourar o timeout da placa.
-            url_path = urllib.parse.urlparse(track.url).path.lower()
-            if url_path.endswith((".m4a", ".mp4")) or "mp4" in (track.mime_type or ""):
-                dl.done.wait(timeout=3.5)
-            elif not dl.complete:
-                dl.wait_bytes(131072, timeout=2.0)
-            if dl.complete:
-                cmd += ["-i", str(dl.final)]
-                mode = "cache"
-            else:
-                cmd += ["-probesize", "131072", "-analyzeduration", "1000000",
-                        "-i", "pipe:0"]
-                feeder_dl = dl
-                mode = "progressivo"
-        else:
-            if track.url.startswith(("http://", "https://")):
-                cmd += ["-user_agent", USER_AGENT,
-                        "-reconnect", "1", "-reconnect_streamed", "1",
-                        "-reconnect_delay_max", "5",
-                        "-rw_timeout", "15000000"]
-            cmd += ["-i", track.url]
-        cmd += [
-               "-vn", "-ac", "1", "-ar", "24000",
-               "-c:a", "libopus", "-b:a", "40k", "-frame_duration", "60",
-               "-application", "audio", "-f", "ogg", "pipe:1"]
-        LAST_PLAY.update({"title": track.label,
-                          "duration_expected": track.duration,
-                          "origin_bytes": dl.total if dl else None,
-                          "sent_bytes": 0, "end": "tocando",
-                          "ffmpeg_rc": None, "at": fmt_dt(),
-                          "mode": mode, "first_byte_ms": None,
-                          "downloaded_bytes": dl.downloaded if dl else None})
-        err_file = tempfile.TemporaryFile()
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE if feeder_dl is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=err_file)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("PLACA PEDIU AUDIO /play/%s mas ffmpeg falhou: %s", play_id, exc)
-            self.send_response(502)
-            self.end_headers()
-            return
-        if feeder_dl is not None:
-            threading.Thread(target=_feed_ffmpeg, args=(feeder_dl, proc.stdin),
-                             name=f"feed-{play_id}", daemon=True).start()
-        assert proc.stdout is not None
-        # Espera o primeiro bloco antes de responder 200: se a origem
-        # falhar, ainda da para devolver 502 em vez de stream vazio.
-        # read1 devolve o que chegou sem esperar encher o buffer.
-        import select as _select
-        ready, _, _ = _select.select([proc.stdout], [], [], 12)
-        first = proc.stdout.read1(8192) if ready else b""
-        if not first:
-            err_file.seek(0)
-            err = err_file.read().decode(errors="replace")[-300:]
-            proc.kill()
-            log.warning("PLACA PEDIU AUDIO /play/%s mas a origem falhou: %s", play_id, err.strip())
-            LAST_PLAY.update({"end": "sem_audio", "ffmpeg_rc": proc.poll(),
-                              "downloaded_bytes": dl.downloaded if dl else None,
-                              "at": fmt_dt()})
+        candidates = [track, *play_fallbacks(play_id)]
+        log.info("PLACA PEDIU AUDIO /play/%s titulo=%s fonte=%s reservas=%s",
+                 play_id, track.label, track.source, len(candidates) - 1)
+        started = None
+        used = track
+        for idx, candidate in enumerate(candidates):
+            # Orcamento total ~4,6s (placa desiste em 5s): escolhida
+            # ganha mais tempo; reservas, ja aquecidas, menos.
+            elapsed = time.time() - t_start
+            if elapsed > 4.2:
+                break
+            budget = 3.0 if idx == 0 else min(1.6, 4.6 - elapsed)
+            if budget < 0.5:
+                break
+            started = self._try_stream(exe, candidate, budget)
+            if started is not None:
+                used = candidate
+                if idx:
+                    log.info("reserva assumiu: %s (escolhida era %s)",
+                             candidate.label, track.label)
+                break
+        if started is None:
+            LAST_PLAY.update({"title": track.label, "end": "sem_audio",
+                              "sent_bytes": 0, "at": fmt_dt(),
+                              "first_byte_ms": int((time.time() - t_start) * 1000)})
             try:
                 self.send_response(502)
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            err_file.close()
             return
+        proc, first, dl, mode, err_file = started
         first_byte_ms = int((time.time() - t_start) * 1000)
-        LAST_PLAY.update({"first_byte_ms": first_byte_ms,
+        LAST_PLAY.update({"title": used.label,
+                          "duration_expected": used.duration,
+                          "origin_bytes": dl.total if dl else None,
+                          "sent_bytes": 0, "end": "tocando",
+                          "ffmpeg_rc": None, "at": fmt_dt(),
+                          "mode": mode, "first_byte_ms": first_byte_ms,
                           "downloaded_bytes": dl.downloaded if dl else None})
         log.info("PLACA AUDIO /play/%s primeiro byte em %sms modo=%s baixado=%s/%s",
                  play_id, first_byte_ms, mode,
@@ -2120,6 +2426,14 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         sent = 0
+        # v0.7.11: envio ritmado (~72 kbps = 1,8x o opus de 40k, com
+        # rajada inicial de 128 KiB de buffer). Sem ritmo, o servico
+        # despejava a faixa inteira nos buffers de rede em <1 min e a
+        # placa parava no meio (Tempo Perdido 09:54: sent_bytes total,
+        # placa parou ~metade). Ritmo mantem a conexao viva e o buffer
+        # da placa cheio sem transbordar.
+        pace_rate = 9000.0
+        pace_burst = 131072
         try:
             self.wfile.write(first)
             self.wfile.flush()
@@ -2131,6 +2445,11 @@ class HealthHandler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 sent += len(chunk)
+                if sent > pace_burst:
+                    target = t_start + (sent - pace_burst) / pace_rate
+                    delay = target - time.time()
+                    if delay > 0:
+                        time.sleep(min(delay, 2.0))
             proc.wait(timeout=10)
             log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=origem (opus)", play_id, sent)
             LAST_PLAY.update({"sent_bytes": sent, "end": "origem",
