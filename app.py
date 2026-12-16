@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -265,7 +265,9 @@ LYRICS_REGISTRY: dict[str, dict[str, Any]] = {}
 LAST_LYRICS: dict[str, Any] = {"track": None, "lines": None, "error": None, "at": None,
                                "sync_scale": None, "lyrics_duration": None,
                                "track_duration": None}
-LAST_COMMAND: dict[str, Any] = {"title": None, "lyrics_lines": None, "at": None}
+LAST_COMMAND: dict[str, Any] = {"title": None, "lyrics_lines": None, "at": None,
+                               "action": None, "last_poll_at": None,
+                               "spotify_frames": 0}
 LAST_PLAY: dict[str, Any] = {"title": None, "duration_expected": None,
                              "origin_bytes": None, "sent_bytes": None,
                              "end": None, "ffmpeg_rc": None, "at": None,
@@ -2683,7 +2685,7 @@ def spotify_frame_command() -> dict[str, Any] | None:
             "previous": previous, "current": current, "next": nxt,
             "progress_ms": progress,
             "duration_ms": int(state.get("duration_ms") or 0),
-            "lyrics_lines": len(lines)}
+            "lyrics_count": len(lines)}
 
 
 def spotify_status() -> dict[str, Any]:
@@ -2763,10 +2765,22 @@ class HealthHandler(BaseHTTPRequestHandler):
             command = spotify_frame_command()
             if not command and params.get("spotify"):
                 command = {"action": "spotify_stop"}
+        LAST_COMMAND["last_poll_at"] = fmt_dt()
         if command:
+            # lyrics_lines e lista no play, mas o quadro Spotify nao
+            # embute linhas (so previous/current/next). len() num int
+            # derrubava a resposta inteira (bug 0.8.0/0.8.1: placa
+            # pollava, servico buscava a letra e a conexao caia sem
+            # entregar o quadro -- tela ficava no relogio).
+            raw_lines = command.get("lyrics_lines")
+            n_lines = (len(raw_lines) if isinstance(raw_lines, list)
+                       else int(command.get("lyrics_count") or 0))
+            if command.get("action") == "spotify":
+                LAST_COMMAND["spotify_frames"] += 1
             LAST_COMMAND.update({
                 "title": command.get("title"),
-                "lyrics_lines": len(command.get("lyrics_lines") or []),
+                "lyrics_lines": n_lines,
+                "action": command.get("action"),
                 "at": fmt_dt()})
             log.info("COMANDO ENTREGUE A PLACA acao=%s id=%s titulo=%s",
                      command.get("action"), command.get("id", "-"),
