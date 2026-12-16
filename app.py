@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -667,7 +667,7 @@ def own_music(query: str = "") -> list[Track]:
 
 def audius_search(query: str, limit: int = 8) -> list[Track]:
     url = qs("https://api.audius.co/v1/tracks/search", {"query": query, "limit": limit, "app_name": AUDIUS_APP_NAME})
-    data = http_json(url)
+    data = http_json(url, timeout=7)
     out = []
     for item in data.get("data", []):
         tid = item.get("id")
@@ -749,7 +749,7 @@ def archive_search(query: str, limit: int = 5) -> list[Track]:
         if not ident:
             continue
         try:
-            meta = http_json(f"https://archive.org/metadata/{urllib.parse.quote(ident)}", timeout=12)
+            meta = http_json(f"https://archive.org/metadata/{urllib.parse.quote(ident)}", timeout=5)
         except Exception:
             continue
         files = [f for f in meta.get("files", []) if str(f.get("name", "")).lower().endswith((".mp3", ".ogg"))]
@@ -807,7 +807,7 @@ def collect_jobs(jobs, timeout: int = 25) -> list[Track]:
     out: list[Track] = []
     if not jobs:
         return out
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs)))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(jobs)))
     futures = [pool.submit(j) for j in jobs]
     try:
         for fut in concurrent.futures.as_completed(futures, timeout=timeout):
@@ -841,7 +841,7 @@ def openverse_search(query: str, limit: int = 10) -> list[Track]:
         return []
     data = http_json(qs("https://api.openverse.org/v1/audio/", {
         "q": query, "page_size": limit, "categories": "music",
-        "filter_dead": "false"}), timeout=20)
+        "filter_dead": "false"}), timeout=8)
     out = []
     for item in data.get("results", []):
         url = item.get("url") or ""
@@ -870,9 +870,23 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         v = clean_text(v, 120)
         if v and norm(v) not in {norm(x) for x in variants}:
             variants.append(v)
+    # v0.7.5 (producao 16/12 00:25): o modelo muitas vezes manda SO
+    # query ("Tempo Perdido Legiao Urbana"), sem title/artist. Audius
+    # com titulo+artista retorna vazio; so o titulo acha a completa.
+    # Deriva titulos provaveis removendo palavras finais (artista) e
+    # cortando em separadores ("titulo - artista", "titulo de artista").
+    if not title:
+        base = re.split(r"\s+[-–—]\s+|\s+(?:de|do|da|by)\s+", query, flags=re.I)[0]
+        words = base.split()
+        derived = [base] + [" ".join(words[:k]) for k in range(len(words)-1, 0, -1)]
+        for v in derived:
+            v = clean_text(v, 120)
+            if v and len(v) > 2 and norm(v) not in {norm(x) for x in variants}:
+                variants.append(v)
     jobs = [lambda: own_music(query)]
-    for v in variants[:3]:
+    for v in variants[:6]:
         jobs.append(lambda v=v: audius_search(v, 10))
+    for v in variants[:3]:
         jobs.append(lambda v=v: openverse_search(v, 10))
     jobs.append(lambda: jamendo_search(query, limit=10))
     if title:
@@ -884,7 +898,7 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         jobs.append(lambda: deezer_preview_search(query, 5))
         if title and artist:
             jobs.append(lambda: deezer_preview_search(f"{title} {artist}", 5))
-    tracks = collect_jobs(jobs, timeout=35)
+    tracks = collect_jobs(jobs, timeout=18)
     seen: set[tuple[str, str, bool]] = set()
     ranked = []
     for track in tracks:
@@ -947,6 +961,16 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
             bonus -= min(80.0, abs(t.duration - ref_duration) / 3.0)
         return bonus
     ranked.sort(key=lambda t: (tier(t), -(t.score + version_bonus(t))))
+    # v0.7.5: nunca aceitar previa sem uma segunda passada completa
+    # usando titulo/artista canonicos da propria previa (Deezer).
+    if allow_preview and ranked and ranked[0].preview:
+        pv = ranked[0]
+        log.info("topo foi previa (%s); segunda passada completa por titulo", pv.label)
+        extra = search_all(f"{pv.title} {pv.artist}".strip(), pv.title, pv.artist,
+                           limit=limit, allow_preview=False)
+        full = [t for t in extra if is_full_song(t)]
+        if full:
+            return (full + ranked)[:limit]
     return ranked[:limit]
 
 GENRE_TERMS = {
