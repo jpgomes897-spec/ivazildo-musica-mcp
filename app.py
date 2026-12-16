@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2479,8 +2479,14 @@ def _feed_ffmpeg(dl: TrackDownload, stdin: Any) -> None:
 # (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) e o refresh token fica
 # no servidor (arquivo local ou SPOTIFY_REFRESH_TOKEN) -- nunca no
 # chat nem no GitHub. Login: abrir /spotify/login no celular.
-SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
-SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+def _clean_credential(value: str) -> str:
+    # Colar pelo celular pode trazer espaco/quebra de linha/aspas junto;
+    # ID e segredo do Spotify nao tem espaco, entao remove tudo isso.
+    return re.sub(r"\s+", "", value.strip().strip("\"'"))
+
+
+SPOTIFY_CLIENT_ID = _clean_credential(os.getenv("SPOTIFY_CLIENT_ID", ""))
+SPOTIFY_CLIENT_SECRET = _clean_credential(os.getenv("SPOTIFY_CLIENT_SECRET", ""))
 SPOTIFY_REDIRECT_URI = os.getenv(
     "SPOTIFY_REDIRECT_URI", f"{PUBLIC_BASE_URL}/spotify/callback").strip()
 SPOTIFY_TOKEN_FILE = Path(os.getenv(
@@ -2492,6 +2498,7 @@ _SPOTIFY: dict[str, Any] = {
     "oauth_state": "", "state_cache": None, "state_at": 0.0,
     "lyrics_track_id": "", "lyrics_lines": [],
     "last_error": None, "connected": False, "now": None,
+    "last_oauth_error": None, "last_oauth_at": None,
 }
 if not _SPOTIFY["refresh_token"]:
     try:
@@ -2510,6 +2517,23 @@ def _spotify_save_refresh(token: str) -> None:
         log.warning("nao consegui guardar o refresh token do Spotify em arquivo")
 
 
+class SpotifyTokenError(Exception):
+    """Erro seguro da troca de token: so codigo/descricao do Spotify,
+    nunca segredo, codigo de autorizacao nem token."""
+
+    def __init__(self, code: str, description: str = "",
+                 http_status: int | None = None):
+        self.code = re.sub(r"[^A-Za-z0-9_.-]", "", code or "erro")[:60]
+        self.description = re.sub(r"[\r\n]+", " ", description or "")[:200]
+        self.http_status = http_status
+        super().__init__(self.code)
+
+    def safe(self) -> str:
+        http = f" HTTP {self.http_status}" if self.http_status else ""
+        desc = f": {self.description}" if self.description else ""
+        return f"{self.code}{http}{desc}"
+
+
 def _spotify_token_request(form: dict[str, str]) -> dict[str, Any]:
     data = urllib.parse.urlencode(form).encode()
     basic = base64.b64encode(
@@ -2519,8 +2543,25 @@ def _spotify_token_request(form: dict[str, str]) -> dict[str, Any]:
         headers={"Authorization": f"Basic {basic}",
                  "Content-Type": "application/x-www-form-urlencoded",
                  "User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        # v0.8.1: antes o corpo do erro era jogado fora e a pagina so
+        # dizia "confira o Redirect URI" (diagnostico errado). Agora o
+        # codigo real (invalid_client/invalid_grant/...) aparece seguro.
+        code, description = f"http_{exc.code}", ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8", "replace"))
+            if isinstance(payload, dict):
+                code = str(payload.get("error") or code)
+                description = str(payload.get("error_description") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        raise SpotifyTokenError(code, description, exc.code) from None
+    except urllib.error.URLError as exc:
+        raise SpotifyTokenError(
+            "rede", type(exc.reason).__name__) from None
 
 
 def _spotify_access_token() -> str:
@@ -2534,6 +2575,11 @@ def _spotify_access_token() -> str:
             tok = _spotify_token_request({
                 "grant_type": "refresh_token",
                 "refresh_token": str(_SPOTIFY["refresh_token"])})
+        except SpotifyTokenError as exc:
+            _SPOTIFY["last_error"] = f"refresh: {exc.safe()}"
+            _SPOTIFY["connected"] = False
+            log.warning("Spotify refresh falhou: %s", exc.safe())
+            return ""
         except Exception as exc:  # noqa: BLE001
             _SPOTIFY["last_error"] = f"refresh: {type(exc).__name__}"
             _SPOTIFY["connected"] = False
@@ -2641,10 +2687,23 @@ def spotify_frame_command() -> dict[str, Any] | None:
 
 
 def spotify_status() -> dict[str, Any]:
+    # Diagnostico SEM valores: tamanhos/formato bastam para saber se o
+    # segredo foi colado errado/trocado, sem expor credencial nenhuma.
+    hexish = lambda v: bool(v) and all(c in "0123456789abcdef" for c in v.lower())  # noqa: E731
     return {"configured": bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET),
             "connected": bool(_SPOTIFY["refresh_token"]),
             "now_playing": _SPOTIFY["now"],
             "last_error": _SPOTIFY["last_error"],
+            "last_oauth_error": _SPOTIFY["last_oauth_error"],
+            "last_oauth_at": _SPOTIFY["last_oauth_at"],
+            "redirect_uri": SPOTIFY_REDIRECT_URI,
+            "client_id_len": len(SPOTIFY_CLIENT_ID),
+            "client_secret_len": len(SPOTIFY_CLIENT_SECRET),
+            "credentials_look_hex": bool(
+                hexish(SPOTIFY_CLIENT_ID) and hexish(SPOTIFY_CLIENT_SECRET)),
+            "id_equals_secret": bool(
+                SPOTIFY_CLIENT_ID
+                and SPOTIFY_CLIENT_ID == SPOTIFY_CLIENT_SECRET),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
 
@@ -2748,7 +2807,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         url = qs("https://accounts.spotify.com/authorize", {
             "client_id": SPOTIFY_CLIENT_ID, "response_type": "code",
             "redirect_uri": SPOTIFY_REDIRECT_URI, "state": state,
-            "scope": "user-read-currently-playing user-read-playback-state"})
+            "scope": "user-read-currently-playing user-read-playback-state",
+            "show_dialog": "true"})
         self.send_response(302)
         self.send_header("Location", url)
         self.send_header("Cache-Control", "no-store")
@@ -2758,7 +2818,21 @@ class HealthHandler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
         code = (params.get("code") or [""])[0]
         state = (params.get("state") or [""])[0]
+        oauth_error = (params.get("error") or [""])[0]
+        if oauth_error:
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "", oauth_error)[:60]
+            _SPOTIFY["last_oauth_error"] = f"authorize: {safe}"
+            _SPOTIFY["last_oauth_at"] = fmt_dt()
+            log.warning("Spotify authorize recusou: %s", safe)
+            self._spotify_page(
+                "Nao deu certo",
+                f"O Spotify recusou na autorizacao ({safe}). Confira se "
+                "o e-mail da conta esta em Gerenciamento de usuarios do "
+                "app e abra /spotify/login de novo.", 400)
+            return
         if not code or not state or state != _SPOTIFY.get("oauth_state"):
+            _SPOTIFY["last_oauth_error"] = "state_invalido_ou_sem_code"
+            _SPOTIFY["last_oauth_at"] = fmt_dt()
             self._spotify_page("Nao deu certo",
                                "Autorizacao cancelada ou expirada. "
                                "Abra /spotify/login de novo.", 400)
@@ -2768,17 +2842,41 @@ class HealthHandler(BaseHTTPRequestHandler):
             tok = _spotify_token_request({
                 "grant_type": "authorization_code", "code": code,
                 "redirect_uri": SPOTIFY_REDIRECT_URI})
+        except SpotifyTokenError as exc:
+            _SPOTIFY["last_oauth_error"] = f"token: {exc.safe()}"
+            _SPOTIFY["last_oauth_at"] = fmt_dt()
+            _SPOTIFY["last_error"] = f"oauth: {exc.safe()}"
+            log.warning("Spotify callback falhou: %s", exc.safe())
+            hints = {
+                "invalid_client": (
+                    "O segredo do cliente no Render esta errado ou "
+                    "trocado. Copie de novo em Exibir segredo do cliente "
+                    "e cole em SPOTIFY_CLIENT_SECRET, sem trocar com o ID."),
+                "invalid_grant": (
+                    "Codigo expirado ou ja usado. Abra /spotify/login "
+                    "uma vez so e nao atualize a pagina do callback."),
+            }
+            hint = hints.get(exc.code,
+                             "Abra /spotify/login de novo uma vez.")
+            self._spotify_page(
+                "Nao deu certo",
+                f"Erro do Spotify: {exc.safe()}. {hint}", 502)
+            return
         except Exception as exc:  # noqa: BLE001
+            _SPOTIFY["last_oauth_error"] = f"token: {type(exc).__name__}"
+            _SPOTIFY["last_oauth_at"] = fmt_dt()
             log.warning("Spotify callback falhou: %s", type(exc).__name__)
             self._spotify_page("Nao deu certo",
-                               "O Spotify recusou a autorizacao. Confira o "
-                               "Redirect URI do app e tente de novo.", 502)
+                               "Falha inesperada ao falar com o Spotify. "
+                               "Abra /spotify/login de novo.", 502)
             return
         if tok.get("refresh_token"):
             _spotify_save_refresh(str(tok["refresh_token"]))
         _SPOTIFY["access_token"] = str(tok.get("access_token") or "")
         _SPOTIFY["access_expires"] = time.time() + float(tok.get("expires_in") or 3600)
         _SPOTIFY["connected"] = True
+        _SPOTIFY["last_oauth_error"] = None
+        _SPOTIFY["last_error"] = None
         _SPOTIFY["state_cache"] = None
         log.info("SPOTIFY autorizado pelo Joao (refresh guardado no servidor)")
         self._spotify_page(
