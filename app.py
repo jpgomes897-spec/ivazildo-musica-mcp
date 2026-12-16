@@ -274,6 +274,7 @@ LAST_PLAY: dict[str, Any] = {"title": None, "duration_expected": None,
                              "mode": None, "first_byte_ms": None,
                              "downloaded_bytes": None}
 _LYRICS_CACHE: dict[str, list[list[Any]]] = {}
+LYRICS_LEAD_MS = int(os.environ.get("LYRICS_LEAD_MS", "3000"))
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 
@@ -521,6 +522,11 @@ def start_lyrics_fetch(play_id: str, track: Track, wanted_title: str = "",
     except Exception as exc:  # nunca derrubar o servico por letra
         log.warning("letra falhou (%s): %s", track.label, exc)
         lines = []
+    # Adianta a letra: a placa conta o tempo desde que recebe o comando,
+    # mas o audio (no celular) demora para comecar. Valor em ms, ajustavel
+    # pela variavel de ambiente LYRICS_LEAD_MS (padrao 3000).
+    if lines and LYRICS_LEAD_MS:
+        lines = [[max(0, int(ms) - LYRICS_LEAD_MS), text] for ms, text in lines]
     with REGISTRY_LOCK:
         LYRICS_REGISTRY[play_id] = {"lines": lines, "expires": time.time() + 3600}
         for key in [k for k, v in LYRICS_REGISTRY.items() if v["expires"] < time.time()]:
