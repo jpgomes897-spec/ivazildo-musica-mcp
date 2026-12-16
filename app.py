@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.6"
+VERSION = "0.8.7"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2543,9 +2543,14 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # no Render (ex.: 2800) sem trocar o app.py.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3400"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2600"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 3400
+    SPOTIFY_LYRICS_LEAD_MS = 2600
+# v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
+# musicas"): +3400ms mostrava o verso bem antes de ser cantado e
+# linhas curtas sumiam entre polls (pulo/corte). Com a troca local
+# v24 + poll de 0,8s o lead volta a 2600ms e o firmware segura cada
+# verso por ~1s com fila anti-pulo.
 # Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
 # sair de estado velho extrapolado; 0,9s garante consulta fresca a
 # cada poll da placa (40/min, tranquilo no limite da Web API).
@@ -2714,6 +2719,93 @@ def spotify_now_playing() -> dict[str, Any] | None:
     return state
 
 
+
+# v0.8.7 (Joao 16/12 16:28: traducao da letra em ingles em texto
+# pequeno): traducao PT da linha atual/proxima, em cache, buscada em
+# segundo plano (nunca trava o quadro; sem traducao pronta o campo
+# vai vazio e entra no poll seguinte). So quando a letra nao parece
+# portugues. Endpoint publico do Google Tradutor, timeout curto,
+# janela de versos numa requisicao so.
+_TRANSLATION_CACHE: dict[str, str] = {}
+_TRANSLATION_PENDING: set[str] = set()
+_TRANSLATION_LOCK = threading.Lock()
+_PT_WORDS = {"de", "que", "eu", "voce", "não", "nao", "para", "com", "uma",
+             "meu", "minha", "seu", "sua", "amor", "coração", "coracao",
+             "quando", "onde", "como", "mais", "muito", "estou", "está",
+             "esta", "são", "sao", "foi", "ser", "ter", "dia", "noite"}
+_EN_WORDS = {"the", "and", "you", "your", "love", "heart", "when", "where",
+             "what", "with", "this", "that", "have", "will", "never",
+             "always", "cause", "can't", "don't", "i'm", "it's", "me",
+             "my", "we", "all", "day", "night", "time", "feel", "know"}
+
+
+def _looks_portuguese(texts: list[str]) -> bool:
+    joined = " ".join(texts).lower()
+    words = re.findall(r"[a-zà-ÿ']+", joined)
+    if not words:
+        return True
+    pt = sum(1 for w in words if w in _PT_WORDS)
+    en = sum(1 for w in words if w in _EN_WORDS)
+    pt += sum(2 for ch in joined if ch in "ãõç")
+    return pt >= en
+
+
+def _translate_window(texts: list[str]) -> None:
+    try:
+        query = "\n".join(texts)
+        url = ("https://translate.googleapis.com/translate_a/single"
+               "?client=gtx&sl=auto&tl=pt&dt=t&q=" + urllib.parse.quote(query))
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:
+            time.sleep(1.5)  # 429 transitorio: uma segunda chance
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        translated = "".join(str(seg[0]) for seg in (data[0] or []) if seg)
+        parts = [p.strip() for p in translated.split("\n")]
+        with _TRANSLATION_LOCK:
+            if len(parts) == len(texts):
+                for src, dst in zip(texts, parts):
+                    if dst and dst.lower() != src.strip().lower():
+                        _TRANSLATION_CACHE[src] = dst[:120]
+            elif len(texts) == 1 and translated.strip():
+                dst = translated.strip()
+                if dst.lower() != texts[0].strip().lower():
+                    _TRANSLATION_CACHE[texts[0]] = dst[:120]
+    except Exception as exc:  # noqa: BLE001 - traducao e opcional
+        log.warning("Traducao da letra falhou: %s", type(exc).__name__)
+    finally:
+        with _TRANSLATION_LOCK:
+            for src in texts:
+                _TRANSLATION_PENDING.discard(src)
+
+
+def lyric_translations(lines: list, idx: int) -> tuple[str, str]:
+    """(traducao atual, traducao proxima); dispara busca em background."""
+    if idx < 0 or not lines:
+        return "", ""
+    window = [str(lines[i][1]).strip()
+              for i in range(max(0, idx - 1), min(len(lines), idx + 6))]
+    window = [t for t in window if t]
+    if not window or _looks_portuguese(window):
+        return "", ""
+    current = str(lines[idx][1]).strip()
+    nxt = str(lines[idx + 1][1]).strip() if idx + 1 < len(lines) else ""
+    with _TRANSLATION_LOCK:
+        missing = [t for t in window
+                   if t not in _TRANSLATION_CACHE and t not in _TRANSLATION_PENDING]
+        for t in missing:
+            _TRANSLATION_PENDING.add(t)
+        result = (_TRANSLATION_CACHE.get(current, ""),
+                  _TRANSLATION_CACHE.get(nxt, ""))
+    if missing:
+        threading.Thread(target=_translate_window, args=(missing,),
+                         daemon=True).start()
+    return result
+
+
 def spotify_frame_command() -> dict[str, Any] | None:
     """Quadro de letra do Spotify para a placa, ou None se pausado."""
     state = spotify_now_playing()
@@ -2753,9 +2845,12 @@ def spotify_frame_command() -> dict[str, Any] | None:
     # de ~3s na troca de verso). 0 = sem proximo verso conhecido.
     next_in_ms = (max(0, int(lines[idx + 1][0]) - progress)
                   if idx + 1 < len(lines) else 0)
+    translation, next_translation = lyric_translations(lines, idx)
     return {"action": "spotify", "id": track_id,
             "title": f"{state['title']} — {state.get('artist')}",
             "previous": previous, "current": current, "next": nxt,
+            "translation": translation,
+            "next_translation": next_translation,
             "progress_ms": progress,
             "duration_ms": int(state.get("duration_ms") or 0),
             "lyrics_count": len(lines),
