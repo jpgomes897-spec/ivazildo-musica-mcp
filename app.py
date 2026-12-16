@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.7"
+VERSION = "0.7.8"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -175,6 +175,10 @@ def register_play(track: Track) -> str:
         PLAY_REGISTRY[play_id] = {"track": track, "expires": time.time() + 3600}
         for key in [k for k, v in PLAY_REGISTRY.items() if v["expires"] < time.time()]:
             PLAY_REGISTRY.pop(key, None)
+    try:
+        start_download(track)  # download progressivo ja no pedido (v0.7.8)
+    except Exception:  # noqa: BLE001 - nunca atrasar o anuncio
+        log.exception("start_download falhou no register_play")
     return play_id
 
 
@@ -199,7 +203,9 @@ LAST_LYRICS: dict[str, Any] = {"track": None, "lines": None, "error": None, "at"
 LAST_COMMAND: dict[str, Any] = {"title": None, "lyrics_lines": None, "at": None}
 LAST_PLAY: dict[str, Any] = {"title": None, "duration_expected": None,
                              "origin_bytes": None, "sent_bytes": None,
-                             "end": None, "ffmpeg_rc": None, "at": None}
+                             "end": None, "ffmpeg_rc": None, "at": None,
+                             "mode": None, "first_byte_ms": None,
+                             "downloaded_bytes": None}
 _LYRICS_CACHE: dict[str, list[list[Any]]] = {}
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
@@ -1174,6 +1180,57 @@ def radio_browser_search(category: str) -> Track | None:
     return None
 
 
+def probe_track_alive(track: Track, timeout: float = 4.0) -> bool:
+    """Confere se a URL da faixa responde audio de verdade.
+
+    Catalogo as vezes lista faixa cujo stream morreu (404): anunciar e
+    so descobrir no /play faz a placa voltar pro relogio sem tocar.
+    GET com Range pequeno; arquivo local nao precisa de sonda.
+    """
+    if not track.url.startswith(("http://", "https://")):
+        return True
+    req = urllib.request.Request(track.url, headers={
+        "User-Agent": USER_AGENT, "Range": "bytes=0-2047",
+        "Accept-Encoding": "identity"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            ctype = (resp.headers.get_content_type() or "").lower()
+            if status not in (200, 206):
+                return False
+            if ctype.startswith(("application/json", "text/")):
+                return False
+            return len(resp.read(2048)) > 0
+    except Exception as exc:  # noqa: BLE001
+        log.warning("sonda: faixa morta %s (%s): %s", track.label, track.source, exc)
+        return False
+
+
+def choose_alive_track(tracks: list[Track], max_probe: int = 8) -> Track | None:
+    """Primeira candidata (na ordem do ranking) com stream vivo.
+
+    Sondas em paralelo para nao atrasar o anuncio; se todas falharem,
+    devolve a primeira mesmo assim (sonda pode dar falso negativo).
+    """
+    if not tracks:
+        return None
+    candidates = tracks[:max_probe]
+    if len(candidates) == 1:
+        return candidates[0] if probe_track_alive(candidates[0]) else candidates[0]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        futures = [pool.submit(probe_track_alive, t) for t in candidates]
+        for track, fut in zip(candidates, futures):
+            try:
+                if fut.result(timeout=6):
+                    if track is not tracks[0]:
+                        log.info("sonda: %s morta; usando %s", tracks[0].label, track.label)
+                    return track
+            except Exception:  # noqa: BLE001
+                continue
+    log.warning("sonda: nenhuma candidata respondeu; usando a primeira")
+    return tracks[0]
+
+
 def play_result(track: Track, spoken: str, wanted_title: str = "",
                 wanted_artist: str = "", query: str = "") -> dict[str, Any]:
     """Registra comando pendente; a placa busca e toca sozinha.
@@ -1441,13 +1498,22 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                                  mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
             if not track:
                 return text_result("Não consegui achar uma música aleatória agora. Tente um gênero, por exemplo sertanejo ou rock clássico.", error=True)
+            for _ in range(2):
+                if probe_track_alive(track):
+                    break
+                retry = random_track(genre=str(args.get("genre") or ""), era=str(args.get("era") or ""),
+                                     country=str(args.get("country") or ""), language=str(args.get("language") or ""),
+                                     mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
+                if not retry:
+                    break
+                track = retry
             return play_result(track, f"Tocando {track.label}, música completa.")
         allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
         tracks = search_all(query, str(args.get("title") or ""), str(args.get("artist") or ""),
                             limit=8, allow_preview=allow_preview)
         if not tracks:
             return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
-        track = tracks[0]
+        track = choose_alive_track(tracks) or tracks[0]
         if track.preview:
             spoken = (f"Só achei a prévia oficial de 30 segundos de {track.label}; "
                       "não é a música completa e vai sem letra, porque a prévia "
@@ -1478,6 +1544,15 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                              mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
         if not track:
             return text_result("Não consegui achar uma música aleatória agora. Tente pedir um gênero, por exemplo sertanejo, rock clássico ou hits atuais.", error=True)
+        for _ in range(2):
+            if probe_track_alive(track):
+                break
+            retry = random_track(genre=str(args.get("genre") or ""), era=str(args.get("era") or ""),
+                                 country=str(args.get("country") or ""), language=str(args.get("language") or ""),
+                                 mood=str(args.get("mood") or ""), current_only=bool(args.get("current_only")))
+            if not retry:
+                break
+            track = retry
         return play_result(track, f"Tocando {track.label}, música completa.")
     if name == "play_radio":
         category = str(args.get("category") or "hits atuais")
@@ -1642,31 +1717,60 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}}
 
 
-# --------------------------------------------------------------------------- prefetch
-# v0.7.7 (Joao 16/12: "Tocou so a metade da musica", Cry/ploccc):
-# a faixa era completa (256s), mas o ffmpeg lia a origem no ritmo da
-# placa (opus 40k, backpressure), mantendo a conexao HTTP lenta aberta
-# por minutos; o no do Audius derrubava no meio (reproduzido local:
-# corte em 144s/256s, "Stream ends prematurely"). Baixando direto, o
-# arquivo inteiro (10,27 MB) chega em segundos e a origem aceita Range.
-# Correcao: baixar a faixa finita inteira antes, com retomada por
-# Range e retries, e transcodificar do arquivo local. Radio ao vivo
-# (sem duracao) continua em streaming direto.
+# --------------------------------------------------------------------------- download progressivo
+# v0.7.7 (Joao 16/12: "Tocou so a metade da musica", Cry/ploccc): baixar
+# a faixa inteira antes de transcodificar resolveu o corte no meio (a
+# origem derrubava a conexao lenta do ffmpeg no ritmo da placa).
+# v0.7.8 (Joao 16/12: "Ele quase foi na hora saiu e voltou para o
+# relogio", The Smiths): esperar o download inteiro antes do primeiro
+# byte estourou o timeout HTTP de 5s do NotifyPlayer da placa
+# (kHttpTimeoutMs=5000) e ela desistia sem tocar nada.
+# Correcao: download progressivo com retomada por Range em thread,
+# comecando ja no register_play (anuncio + polling dao vantagem), e o
+# ffmpeg alimentado por pipe a partir do arquivo que ainda esta
+# baixando. A origem continua sendo lida rapido (sem o backpressure da
+# placa, sem corte no meio) e o primeiro byte de opus sai em ~1-2s.
+# Radio ao vivo (sem duracao) continua em streaming direto.
 AUDIO_CACHE_DIR = Path(os.getenv("AUDIO_CACHE_DIR", Path(tempfile.gettempdir()) / "ivazildo-audio"))
-_PREFETCH_LOCKS: dict[str, threading.Lock] = {}
-_PREFETCH_LOCKS_GUARD = threading.Lock()
 
 
-def _prefetch_lock(key: str) -> threading.Lock:
-    with _PREFETCH_LOCKS_GUARD:
-        return _PREFETCH_LOCKS.setdefault(key, threading.Lock())
+class TrackDownload:
+    """Download de faixa finita em segundo plano, com retomada."""
+
+    def __init__(self, track: Track, key: str):
+        self.track = track
+        self.key = key
+        self.part = AUDIO_CACHE_DIR / f"{key}.part"
+        self.final = AUDIO_CACHE_DIR / f"{key}.audio"
+        self.ok_file = AUDIO_CACHE_DIR / f"{key}.ok"
+        self.total: int | None = None
+        self.downloaded = 0
+        self.consumed = 0
+        self.failed = False
+        self.done = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.done.is_set() and not self.failed and self.final.exists()
+
+    def wait_bytes(self, n: int, timeout: float) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.downloaded >= n or self.done.is_set():
+                return
+            time.sleep(0.03)
 
 
-def prefetch_track(track: Track) -> Path | None:
-    """Baixa a faixa finita inteira (com retomada) e devolve o arquivo.
+_DOWNLOADS: dict[str, TrackDownload] = {}
+_DOWNLOADS_GUARD = threading.Lock()
 
-    None = nao aplicavel (radio/local) ou download falhou; nesse caso o
-    chamador cai para o streaming direto com reconnect do ffmpeg.
+
+def start_download(track: Track) -> TrackDownload | None:
+    """Inicia (ou reaproveita) o download progressivo da faixa.
+
+    None = nao aplicavel (radio/local/duracao desconhecida): o chamador
+    usa streaming direto. Nunca bloqueia quem chama.
     """
     if not track.url.startswith(("http://", "https://")):
         return None
@@ -1674,22 +1778,43 @@ def prefetch_track(track: Track) -> Path | None:
     if not duration or duration > 1200:
         return None  # radio ao vivo / duracao desconhecida: streaming
     key = hashlib.sha256(track.url.encode()).hexdigest()[:24]
+    with _DOWNLOADS_GUARD:
+        existing = _DOWNLOADS.get(key)
+        if existing is not None and not (existing.done.is_set() and existing.failed):
+            return existing
+        dl = TrackDownload(track, key)
+        _DOWNLOADS[key] = dl
+        # Poda de registros antigos ja terminados.
+        finished = [k for k, v in _DOWNLOADS.items() if v.done.is_set()]
+        for old_key in finished[:-20]:
+            _DOWNLOADS.pop(old_key, None)
     AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    final = AUDIO_CACHE_DIR / f"{key}.audio"
-    ok_file = AUDIO_CACHE_DIR / f"{key}.ok"
-    with _prefetch_lock(key):
-        try:
-            if final.exists() and ok_file.exists():
-                if final.stat().st_size == int(ok_file.read_text().strip() or 0):
-                    return final
-        except Exception:  # noqa: BLE001
-            pass
-        part = AUDIO_CACHE_DIR / f"{key}.part"
-        total: int | None = None
-        deadline = time.time() + 90
-        for attempt in range(1, 7):
-            have = part.stat().st_size if part.exists() else 0
-            if total and have >= total:
+    try:
+        if dl.final.exists() and dl.ok_file.exists():
+            size = dl.final.stat().st_size
+            if size == int(dl.ok_file.read_text().strip() or 0) and size >= 50_000:
+                dl.total = dl.downloaded = size
+                dl.done.set()
+                return dl
+    except Exception:  # noqa: BLE001
+        pass
+    if dl.part.exists():
+        dl.downloaded = dl.part.stat().st_size  # prefixo valido p/ retomar
+    dl.thread = threading.Thread(target=_download_worker, args=(dl,),
+                                 name=f"download-{key[:8]}", daemon=True)
+    dl.thread.start()
+    return dl
+
+
+def _download_worker(dl: TrackDownload) -> None:
+    """Baixa a faixa inteira rapido, retomando por Range se cair."""
+    track = dl.track
+    deadline = time.time() + 240
+    try:
+        for attempt in range(1, 9):
+            have = dl.part.stat().st_size if dl.part.exists() else 0
+            dl.downloaded = have
+            if dl.total and have >= dl.total:
                 break
             headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
             if have:
@@ -1701,47 +1826,70 @@ def prefetch_track(track: Track) -> Path | None:
                     crange = resp.headers.get("Content-Range", "")
                     m = re.search(r"/(\d+)\s*$", crange)
                     if m:
-                        total = int(m.group(1))
+                        dl.total = int(m.group(1))
                     elif resp.headers.get("Content-Length"):
-                        total = have + int(resp.headers["Content-Length"]) if status == 206 \
+                        dl.total = have + int(resp.headers["Content-Length"]) if status == 206 \
                             else int(resp.headers["Content-Length"])
-                    mode = "ab" if (have and status == 206) else "wb"
-                    if mode == "wb":
-                        have = 0
-                    with open(part, mode) as fh:
+                    # Servidor ignorou o Range: pula o prefixo ja baixado
+                    # em vez de truncar (o ffmpeg pode ja ter consumido).
+                    skip = have if (have and status != 206) else 0
+                    with open(dl.part, "ab") as fh:
                         while time.time() < deadline:
                             try:
                                 chunk = resp.read(262144)
                             except Exception as exc:  # noqa: BLE001 - IncompleteRead etc.
                                 partial = getattr(exc, "partial", b"") or b""
                                 if partial:
-                                    fh.write(partial)
+                                    if skip:
+                                        partial = partial[skip:]
+                                        skip = 0
+                                    if partial:
+                                        fh.write(partial)
+                                        fh.flush()
+                                        have += len(partial)
+                                        dl.downloaded = have
                                 raise
                             if not chunk:
                                 break
+                            if skip:
+                                if len(chunk) <= skip:
+                                    skip -= len(chunk)
+                                    continue
+                                chunk = chunk[skip:]
+                                skip = 0
                             fh.write(chunk)
+                            fh.flush()
                             have += len(chunk)
+                            dl.downloaded = have
                             if have > 80 * 1024 * 1024:
                                 raise ValueError("arquivo grande demais")
             except Exception as exc:  # noqa: BLE001
-                log.warning("prefetch tentativa %s falhou (%s): %s",
+                code = getattr(exc, "code", None)
+                log.warning("download tentativa %s falhou (%s): %s",
                             attempt, track.label, exc)
+                if code is not None and 400 <= code < 500 and code not in (408, 429):
+                    dl.failed = True  # permanente (ex.: 404): nao retentar
+                    return
                 if time.time() >= deadline:
                     break
                 time.sleep(min(2 * attempt, 6))
                 continue
-            have = part.stat().st_size if part.exists() else 0
-            if total is None or have >= total:
+            have = dl.part.stat().st_size if dl.part.exists() else 0
+            dl.downloaded = have
+            if dl.total is None or have >= dl.total:
                 break
-            log.warning("prefetch incompleto %s/%s bytes (%s); retomando",
-                        have, total, track.label)
-        have = part.stat().st_size if part.exists() else 0
-        if have < 50_000 or (total and have < total):
-            log.warning("prefetch desistiu: %s/%s bytes (%s)", have, total, track.label)
-            return None
-        part.replace(final)
-        ok_file.write_text(str(have))
-        log.info("prefetch completo: %s bytes (%s)", have, track.label)
+            log.warning("download incompleto %s/%s bytes (%s); retomando",
+                        have, dl.total, track.label)
+        have = dl.part.stat().st_size if dl.part.exists() else 0
+        dl.downloaded = have
+        if have < 50_000 or (dl.total and have < dl.total):
+            dl.failed = True
+            log.warning("download desistiu: %s/%s bytes (%s)", have, dl.total, track.label)
+            return
+        dl.total = have
+        dl.part.replace(dl.final)
+        dl.ok_file.write_text(str(have))
+        log.info("download completo: %s bytes (%s)", have, track.label)
         # Poda simples do cache (arquivos com mais de 6h).
         cutoff = time.time() - 6 * 3600
         for old in AUDIO_CACHE_DIR.iterdir():
@@ -1750,7 +1898,58 @@ def prefetch_track(track: Track) -> Path | None:
                     old.unlink()
             except Exception:  # noqa: BLE001
                 pass
-        return final
+    except Exception:  # noqa: BLE001
+        dl.failed = True
+        log.exception("download falhou (%s)", track.label)
+    finally:
+        dl.done.set()
+
+
+def _feed_ffmpeg(dl: TrackDownload, stdin: Any) -> None:
+    """Alimenta o ffmpeg com o arquivo que ainda esta baixando.
+
+    Le apenas ate dl.downloaded (bytes ja gravados e com flush) e
+    espera o download avancar; fecha o stdin no fim para o ffmpeg
+    terminar a faixa. Se o download falhar incompleto, fecha mesmo
+    assim (toca o que deu, ultimo recurso).
+    """
+    try:
+        fh = None
+        while fh is None:
+            for path in (dl.part, dl.final):
+                try:
+                    fh = open(path, "rb")
+                    break
+                except OSError:
+                    pass
+            if fh is None:
+                if dl.done.is_set():
+                    return
+                time.sleep(0.03)
+        pos = 0
+        with fh:
+            while True:
+                if pos < dl.downloaded:
+                    data = fh.read(min(65536, dl.downloaded - pos))
+                    if not data:
+                        time.sleep(0.02)
+                        continue
+                    stdin.write(data)
+                    stdin.flush()
+                    pos += len(data)
+                    dl.consumed = pos
+                elif dl.done.is_set():
+                    if pos >= dl.downloaded:
+                        break
+                else:
+                    time.sleep(0.03)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # --------------------------------------------------------------------------- transporte
@@ -1814,10 +2013,13 @@ class HealthHandler(BaseHTTPRequestHandler):
         """Entrega Ogg-Opus mono 24 kHz transcodificado em streaming.
 
         Formato do NotifyPlayer oficial do firmware (mesmo caminho da
-        voz/notificacao). So IDs registrados por uma tool. O ffmpeg le a
-        origem (MP3/AAC/radio) e escreve Ogg-Opus no stdout; o ritmo e o
-        do playback da placa (backpressure do TCP/fila de decode).
+        voz/notificacao). So IDs registrados por uma tool. Faixa finita:
+        download progressivo com retomada alimentando o ffmpeg por pipe
+        (primeiro byte em ~1-2s, dentro do timeout de 5s da placa, sem
+        a conexao lenta com a origem que cortava no meio). Radio/local:
+        streaming direto com reconnect.
         """
+        t_start = time.time()
         track = play_track(play_id)
         if not track:
             log.warning("PLACA PEDIU AUDIO /play/%s mas o id expirou/nao existe", play_id)
@@ -1833,15 +2035,26 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_response(502)
             self.end_headers()
             return
-        local = prefetch_track(track)
-        LAST_PLAY.update({"title": track.label,
-                          "duration_expected": track.duration,
-                          "origin_bytes": local.stat().st_size if local else None,
-                          "sent_bytes": 0, "end": "tocando",
-                          "ffmpeg_rc": None, "at": fmt_dt()})
+        dl = start_download(track)
         cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin"]
-        if local is not None:
-            cmd += ["-i", str(local)]
+        feeder_dl: TrackDownload | None = None
+        mode = "direto"
+        if dl is not None:
+            # Container que precisa de seek (m4a/mp4): espera baixar,
+            # mas no maximo ~3,5s para nao estourar o timeout da placa.
+            url_path = urllib.parse.urlparse(track.url).path.lower()
+            if url_path.endswith((".m4a", ".mp4")) or "mp4" in (track.mime_type or ""):
+                dl.done.wait(timeout=3.5)
+            elif not dl.complete:
+                dl.wait_bytes(131072, timeout=2.0)
+            if dl.complete:
+                cmd += ["-i", str(dl.final)]
+                mode = "cache"
+            else:
+                cmd += ["-probesize", "131072", "-analyzeduration", "1000000",
+                        "-i", "pipe:0"]
+                feeder_dl = dl
+                mode = "progressivo"
         else:
             if track.url.startswith(("http://", "https://")):
                 cmd += ["-user_agent", USER_AGENT,
@@ -1853,27 +2066,55 @@ class HealthHandler(BaseHTTPRequestHandler):
                "-vn", "-ac", "1", "-ar", "24000",
                "-c:a", "libopus", "-b:a", "40k", "-frame_duration", "60",
                "-application", "audio", "-f", "ogg", "pipe:1"]
+        LAST_PLAY.update({"title": track.label,
+                          "duration_expected": track.duration,
+                          "origin_bytes": dl.total if dl else None,
+                          "sent_bytes": 0, "end": "tocando",
+                          "ffmpeg_rc": None, "at": fmt_dt(),
+                          "mode": mode, "first_byte_ms": None,
+                          "downloaded_bytes": dl.downloaded if dl else None})
         err_file = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=err_file)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if feeder_dl is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=err_file)
         except Exception as exc:  # noqa: BLE001
             log.warning("PLACA PEDIU AUDIO /play/%s mas ffmpeg falhou: %s", play_id, exc)
             self.send_response(502)
             self.end_headers()
             return
+        if feeder_dl is not None:
+            threading.Thread(target=_feed_ffmpeg, args=(feeder_dl, proc.stdin),
+                             name=f"feed-{play_id}", daemon=True).start()
         assert proc.stdout is not None
         # Espera o primeiro bloco antes de responder 200: se a origem
         # falhar, ainda da para devolver 502 em vez de stream vazio.
-        first = proc.stdout.read(8192)
+        # read1 devolve o que chegou sem esperar encher o buffer.
+        import select as _select
+        ready, _, _ = _select.select([proc.stdout], [], [], 12)
+        first = proc.stdout.read1(8192) if ready else b""
         if not first:
             err_file.seek(0)
             err = err_file.read().decode(errors="replace")[-300:]
-            proc.wait(timeout=5)
+            proc.kill()
             log.warning("PLACA PEDIU AUDIO /play/%s mas a origem falhou: %s", play_id, err.strip())
-            self.send_response(502)
-            self.end_headers()
+            LAST_PLAY.update({"end": "sem_audio", "ffmpeg_rc": proc.poll(),
+                              "downloaded_bytes": dl.downloaded if dl else None,
+                              "at": fmt_dt()})
+            try:
+                self.send_response(502)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            err_file.close()
             return
+        first_byte_ms = int((time.time() - t_start) * 1000)
+        LAST_PLAY.update({"first_byte_ms": first_byte_ms,
+                          "downloaded_bytes": dl.downloaded if dl else None})
+        log.info("PLACA AUDIO /play/%s primeiro byte em %sms modo=%s baixado=%s/%s",
+                 play_id, first_byte_ms, mode,
+                 dl.downloaded if dl else "-", dl.total if dl else "-")
         self.send_response(200)
         self.send_header("Content-Type", "audio/ogg")
         self.send_header("Cache-Control", "no-store")
@@ -1884,7 +2125,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             sent += len(first)
             while True:
-                chunk = proc.stdout.read(8192)
+                chunk = proc.stdout.read1(8192)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
@@ -1893,11 +2134,14 @@ class HealthHandler(BaseHTTPRequestHandler):
             proc.wait(timeout=10)
             log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=origem (opus)", play_id, sent)
             LAST_PLAY.update({"sent_bytes": sent, "end": "origem",
-                              "ffmpeg_rc": proc.returncode, "at": fmt_dt()})
+                              "ffmpeg_rc": proc.returncode, "at": fmt_dt(),
+                              "origin_bytes": dl.total if dl else None,
+                              "downloaded_bytes": dl.downloaded if dl else None})
         except (BrokenPipeError, ConnectionResetError):
             log.info("PLACA RECEBEU AUDIO /play/%s bytes=%s fim=desconectou (opus)", play_id, sent)
             LAST_PLAY.update({"sent_bytes": sent, "end": "desconectou",
-                              "ffmpeg_rc": proc.poll(), "at": fmt_dt()})
+                              "ffmpeg_rc": proc.poll(), "at": fmt_dt(),
+                              "downloaded_bytes": dl.downloaded if dl else None})
             proc.kill()
         finally:
             if proc.poll() is None:
