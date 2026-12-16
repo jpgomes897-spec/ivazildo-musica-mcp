@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -286,16 +286,27 @@ def fetch_synced_lyrics(title: str, artist: str) -> list[list[Any]]:
 
 def fetch_lyrics_for(track: Track, wanted_title: str = "", wanted_artist: str = "") -> list[list[Any]]:
     """Letra pela faixa tocada; se falhar, pelo pedido original do Joao."""
+    if "remix" in norm(track.title):
+        # Remix muda a estrutura: letra sincronizada do original
+        # ficaria fora do tempo. Titulo + animacao apenas.
+        LAST_LYRICS["error"] = "remix_sem_letra_sincronizada"
+        return []
     lines = fetch_synced_lyrics(track.title, track.artist)
     if not lines and (wanted_title or wanted_artist):
         lines = fetch_synced_lyrics(wanted_title or track.title,
                                     wanted_artist or track.artist)
-    if lines and track.preview and track.duration:
-        # Preview de 30s: so linhas que cabem; a primeira entra cedo
-        # na tela (intro longa, ex. Tempo Perdido: 1a linha aos 20s,
-        # a tela ficava so no titulo e parecia "sem letra").
-        limit_ms = (track.duration + 2) * 1000
-        lines = [ln for ln in lines if ln[0] <= limit_ms] or lines[:2]
+    if lines and track.preview:
+        # v0.7.4: a previa Deezer de 30s NAO comeca no inicio da faixa
+        # e a API nao informa o ponto de corte. Provado transcrevendo
+        # as previas em 2026-12-15: "Evidencias" comeca ~2:14 da faixa
+        # (refrao final) e "Tempo Perdido" ~0:47. Mostrar a letra da
+        # faixa inteira desde 0 fica atrasada/errada (reclamacao do
+        # Joao). Sem alinhamento confiavel, previa toca so com titulo
+        # + animacao. Excecao: faixa inteira <=35s, previa = faixa toda.
+        full = int(track.extra.get("full_duration") or 0)
+        if not full or full > 35:
+            LAST_LYRICS["error"] = "preview_sem_alinhamento: letra omitida"
+            return []
     return lines
 
 
@@ -626,7 +637,7 @@ def score_track(track: Track, query: str, title: str = "", artist: str = "") -> 
         score += 6 * len(q_words & set(a.split()))
     if any(w in t for w in ("cover", "karaoke", "guia", "instrumental", "tribute")) and not any(
             w in q for w in ("cover", "karaoke", "instrumental")):
-        score -= 35
+        score -= 80
     if not track.preview:
         score += 25
     if track.source == "Arquivos próprios":
@@ -772,7 +783,8 @@ def deezer_preview_search(query: str, limit: int = 5) -> list[Track]:
                          artist=(item.get("artist") or {}).get("name") or "",
                          url=item["preview"], source="Deezer (preview oficial de 30s)",
                          duration=30, license="preview oficial; não é a música completa",
-                         page_url=item.get("link") or "", preview=True))
+                         page_url=item.get("link") or "", preview=True,
+                         extra={"full_duration": item.get("duration")}))
     return out
 
 
@@ -785,7 +797,8 @@ def deezer_chart(limit: int = 25) -> list[Track]:
                              artist=(item.get("artist") or {}).get("name") or "",
                              url=item["preview"], source="Deezer Chart (preview oficial de 30s)",
                              duration=30, license="preview oficial; não é a música completa",
-                             page_url=item.get("link") or "", preview=True))
+                             page_url=item.get("link") or "", preview=True,
+                             extra={"full_duration": item.get("duration")}))
     return out
 
 
@@ -849,16 +862,29 @@ def openverse_search(query: str, limit: int = 10) -> list[Track]:
 
 def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
                allow_preview: bool = True) -> list[Track]:
-    jobs = [
-        lambda: own_music(query),
-        lambda: audius_search(query, 8),
-        lambda: jamendo_search(query, limit=8),
-        lambda: openverse_search(query, 10),
-        lambda: archive_search(query, 4),
-    ]
+    # v0.7.4: varias variantes por fonte. Busca so "titulo artista"
+    # perdia versoes completas que aparecem buscando so o titulo
+    # (ex.: "Tempo Perdido" completa no Audius) ou so o artista.
+    variants = []
+    for v in (query, title, f"{artist} {title}".strip(), f"{title} {artist}".strip()):
+        v = clean_text(v, 120)
+        if v and norm(v) not in {norm(x) for x in variants}:
+            variants.append(v)
+    jobs = [lambda: own_music(query)]
+    for v in variants[:3]:
+        jobs.append(lambda v=v: audius_search(v, 10))
+        jobs.append(lambda v=v: openverse_search(v, 10))
+    jobs.append(lambda: jamendo_search(query, limit=10))
+    if title:
+        jobs.append(lambda: jamendo_search(title, limit=10))
+    jobs.append(lambda: archive_search(query, 4))
+    if title:
+        jobs.append(lambda: archive_search(title, 4))
     if allow_preview:
         jobs.append(lambda: deezer_preview_search(query, 5))
-    tracks = collect_jobs(jobs)
+        if title and artist:
+            jobs.append(lambda: deezer_preview_search(f"{title} {artist}", 5))
+    tracks = collect_jobs(jobs, timeout=35)
     seen: set[tuple[str, str, bool]] = set()
     ranked = []
     for track in tracks:
@@ -869,31 +895,58 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         seen.add(key)
         ranked.append(track)
 
-    # Ranking em faixas (v0.5.1): completa do artista certo > preview
-    # oficial do original > cover/versao completa > preview fraco.
-    # Antes era so score numerico e um preview exato podia passar na
-    # frente de completa boa (bonus de completa era so +25).
+    # Ranking v0.7.4 (Joao: "ta tocando so 30 segundos"): versao
+    # COMPLETA do titulo pedido (cover/remix/outro artista, anunciada
+    # como versao) vem ANTES da previa oficial do original. Guia/
+    # karaoke/instrumental nao conta como versao.
     q, wanted_title, wanted_artist = norm(query), norm(title), norm(artist)
-    cover_words = ("cover", "karaoke", "guia", "instrumental", "tribute", "remix contest")
+    bad_words = ("karaoke", "guia", "instrumental", "tribute", "backing")
     def tier(t: Track) -> int:
         tt, aa = norm(t.title), norm(t.artist)
-        title_match = bool((wanted_title and (tt == wanted_title or wanted_title in tt))
+        title_exact = bool(wanted_title and (tt == wanted_title
+                           or tt.startswith(wanted_title + " (")
+                           or tt.startswith(wanted_title + " -")
+                           or tt.endswith(" - " + wanted_title)
+                           or (" - " + wanted_title + " (") in tt
+                           or (tt.startswith(wanted_title + " ") and any(
+                               w in tt for w in ("cover", "remix", "versao",
+                                                  "remaster", "ao vivo", "live")))
+                           or (wanted_title in tt and any(
+                               w in tt for w in ("cover", "remix", "versao")))))
+        title_match = title_exact or bool((wanted_title and wanted_title in tt)
                            or (tt and len(tt) > 3 and tt in q))
         artist_known = bool(wanted_artist or (aa and aa in q))
         artist_match = bool((wanted_artist and (aa == wanted_artist or wanted_artist in aa))
                             or (aa and aa in q))
-        is_cover = any(w in tt for w in cover_words) and not any(w in q for w in cover_words)
-        strong = title_match and (artist_match or not artist_known) and not is_cover
+        is_bad = any(w in tt for w in bad_words) and not any(w in q for w in bad_words)
+        strong = title_match and (artist_match or not artist_known) and not is_bad
         if is_full_song(t) and strong:
             return 0
+        if is_full_song(t) and title_exact and not is_bad:
+            return 1  # versao/cover/remix completa do titulo pedido
         if t.preview and strong:
-            return 1
-        if is_full_song(t) and title_match:
-            return 2  # cover/versao completa do titulo pedido
-        if is_full_song(t):
+            return 2
+        if is_full_song(t) and title_match and not is_bad:
             return 3
-        return 4
-    ranked.sort(key=lambda t: (tier(t), -t.score))
+        if is_full_song(t):
+            return 4
+        return 5
+    # Referencia de duracao da faixa original (metadado Deezer da
+    # previa): versao completa com duracao parecida e/ou citando o
+    # artista no titulo ganha de homonima qualquer de mesmo titulo.
+    ref_duration = next((int(t.extra.get("full_duration") or 0) for t in ranked
+                         if t.preview and t.extra.get("full_duration")), 0)
+    def version_bonus(t: Track) -> float:
+        bonus = 0.0
+        tt = norm(t.title)
+        if wanted_artist and wanted_artist in tt:
+            bonus += 60
+        if any(w in tt for w in ("cover", "remix")):
+            bonus += 25
+        if ref_duration and t.duration:
+            bonus -= min(80.0, abs(t.duration - ref_duration) / 3.0)
+        return bonus
+    ranked.sort(key=lambda t: (tier(t), -(t.score + version_bonus(t))))
     return ranked[:limit]
 
 GENRE_TERMS = {
@@ -1291,9 +1344,17 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return text_result(f"Não encontrei “{query}” nos catálogos legais que consigo tocar. Posso tocar uma música parecida, uma aleatória do mesmo estilo ou uma rádio do gênero.", error=True)
         track = tracks[0]
         if track.preview:
-            spoken = f"Só achei a prévia oficial de 30 segundos de {track.label}; não é a música completa."
+            spoken = (f"Só achei a prévia oficial de 30 segundos de {track.label}; "
+                      "não é a música completa e vai sem letra, porque a prévia "
+                      "começa no meio da música.")
+        elif (args.get("artist") and norm(str(args["artist"])) not in norm(track.artist)
+              and norm(track.artist) not in norm(str(args["artist"]))):
+            spoken = (f"Tocando uma versão completa de {track.title}, por {track.artist}; "
+                      "não é a gravação original, mas é a música inteira.")
+        elif any(w in norm(track.title) for w in ("cover", "remix")):
+            spoken = f"Tocando {track.label}, versão completa, música inteira."
         else:
-            spoken = f"Tocando {track.label}."
+            spoken = f"Tocando {track.label}, música completa."
         return play_result(track, spoken, str(args.get("title") or ""),
                            str(args.get("artist") or ""))
     if name == "search_song":
