@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.7"
+VERSION = "0.8.9"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -1619,6 +1619,9 @@ def play_result(track: Track, spoken: str, wanted_title: str = "",
         "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
         "lyrics_url": f"{PUBLIC_BASE_URL}/lyrics/{play_id}",
         "lyrics_lines": lyrics_lines[:80],
+        "story_theme": story_theme_for(track.title, track.artist,
+                                       [track.genre] if track.genre else [],
+                                       lyrics_lines),
         "title": clean_text(track.label, 60),
         "format": track_format(track),
     })
@@ -1758,6 +1761,9 @@ def next_queue_command() -> dict[str, Any] | None:
             "url": f"{PUBLIC_BASE_URL}/play/{play_id}",
             "lyrics_url": f"{PUBLIC_BASE_URL}/lyrics/{play_id}",
             "lyrics_lines": lyrics_lines[:80],
+            "story_theme": story_theme_for(
+                track.title, track.artist,
+                [track.genre] if track.genre else [], lyrics_lines),
             "title": clean_text(track.label, 60),
             "format": track_format(track)}
 
@@ -2543,9 +2549,9 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # no Render (ex.: 2800) sem trocar o app.py.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2600"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3000"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 2600
+    SPOTIFY_LYRICS_LEAD_MS = 3000
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
@@ -2692,11 +2698,14 @@ def spotify_now_playing() -> dict[str, Any] | None:
         else:
             artists = ", ".join(str(a.get("name") or "")
                                 for a in item.get("artists") or [] if a.get("name"))
+            artist_ids = [str(a.get("id") or "")
+                          for a in item.get("artists") or [] if a.get("id")]
             state = {
                 "is_playing": bool(data.get("is_playing")),
                 "track_id": str(item.get("id") or ""),
                 "title": str(item.get("name") or ""),
                 "artist": artists,
+                "artist_id": artist_ids[0] if artist_ids else "",
                 "duration_ms": int(item.get("duration_ms") or 0),
                 "progress_ms": int(data.get("progress_ms") or 0),
             }
@@ -2775,7 +2784,26 @@ def _translate_window(texts: list[str]) -> None:
                 if dst.lower() != texts[0].strip().lower():
                     _TRANSLATION_CACHE[texts[0]] = dst[:120]
     except Exception as exc:  # noqa: BLE001 - traducao e opcional
-        log.warning("Traducao da letra falhou: %s", type(exc).__name__)
+        # v0.8.8: Google 429 deixava a traducao invisivel (foto Joao
+        # 16:48). Fallback MyMemory linha a linha, tambem em background.
+        log.warning("Traducao Google falhou (%s); tentando fallback",
+                    type(exc).__name__)
+        for src in texts:
+            try:
+                url = ("https://api.mymemory.translated.net/get?q="
+                       + urllib.parse.quote(src)
+                       + "&langpair=en|pt-BR")
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+                dst = str((data.get("responseData") or {})
+                          .get("translatedText") or "").strip()
+                if dst and dst.lower() != src.strip().lower():
+                    with _TRANSLATION_LOCK:
+                        _TRANSLATION_CACHE[src] = dst[:120]
+            except Exception:  # noqa: BLE001
+                pass
     finally:
         with _TRANSLATION_LOCK:
             for src in texts:
@@ -2806,6 +2834,145 @@ def lyric_translations(lines: list, idx: int) -> tuple[str, str]:
     return result
 
 
+# v0.8.9 (Joao 16/12 16:59: "nao e para ser sempre a mesma
+# historia, tem que variar de acordo com a musica"): o servico
+# classifica o TEMA da historia pelo titulo/artista/genero do
+# artista (Spotify) e pelas palavras da letra inteira, e a CENA
+# de cada verso pelas palavras do verso atual/proximo. O quadro
+# leva story_theme/story_scene/next_story_scene; o firmware v29
+# desenha capitulos de silhueta diferentes por tema (amor,
+# saudade, festa, estrada, mar, cidade, manha, chuva, sonho,
+# palco) e gira capitulos relacionados do tema da musica.
+STORY_THEMES = ("amor", "saudade", "festa", "estrada", "mar",
+                "cidade", "manha", "chuva", "sonho", "palco")
+_STORY_WORDS: dict[str, tuple[str, ...]] = {
+    "amor": ("amor", "love", "coracao", "heart", "beij", "kiss",
+             "apaixon", "namor", "abrac", "hug", "holding", "linda",
+             "beautiful", "pretty", "querida", "darling", "amante",
+             "romance", "in love", "te amo", "i love", "amar"),
+    "saudade": ("saudade", "miss you", "missing", "adeus", "goodbye",
+                "longe", "far away", "sozinh", "lonely", "chor",
+                "cry", "tears", "lagrim", "partiu", "foi embora",
+                "lembranc", "memory", "yesterday", "ontem", "relogio",
+                "clock", "sem voce", "without you", "triste", "sad",
+                "perdid", "lost", "tempo que passou"),
+    "festa": ("festa", "party", "danc", "dance", "baile", "carnaval",
+              "balada", "club", "pula", "jump", "celebr", "aniversario",
+              "birthday", "confete", "confetti", "funk", "alegria",
+              "happy", "feliz", "vamos", "tonight we", "dancing"),
+    "estrada": ("estrada", "road", "highway", "viagem", "travel",
+                "carro", "dirig", "drive", "driving", "caminho",
+                "journey", "trem", "train", "aviao", "plane", "destino",
+                "destination", "rodovia", "volante", "on the road",
+                "partir", "leaving", "runaway", "fugir"),
+    "mar": ("mare", "oceano", "ocean", "praia", "beach", "onda",
+            "wave", "barco", "boat", "sail", "farol", "lighthouse",
+            "areia", "sand", "mar ", "sea ", "ilha", "island",
+            "naveg", "porto", "harbor", "cais", "sal do mar"),
+    "cidade": ("cidade", "city", "rua", "street", "neon", "predio",
+               "building", "downtown", "taxi", "metro", "avenida",
+               "avenue", "calcada", "sidewalk", "luzes", "lights",
+               "noite", "night", "midnight", "meia-noite", "urbano"),
+    "manha": ("amanhec", "manha", "morning", "sunrise", "acord",
+              "wake up", "waking", "cafe", "coffee", "nascer do sol",
+              "dia novo", "new day", "sol nascendo", "madrugada",
+              "girassol", "sunflower"),
+    "chuva": ("chuva", "rain", "tempestade", "storm", "guarda-chuva",
+              "umbrella", "molhad", "wet", "trovao", "thunder",
+              "relampago", "lightning", "nublado", "cloudy", "gotas",
+              "drops", "pingo", "encharc"),
+    "sonho": ("sonho", "dream", "dorm", "sleep", "estrela", "star",
+              "lua", "moon", "ceu", "sky", "nuvem", "cloud",
+              "voando", "flying", "flutu", "float", "imagin",
+              "fantasia", "magia", "magic", "universo", "universe",
+              "neve ", "snow", "chale", "cabana", "alaska", "inverno", "winter", "frio", "cold",
+              "natal", "christmas"),
+    "palco": ("palco", "stage", "microfone", "microphone", "guitarra",
+              "guitar", "violao", "cantando", "singing", "banda",
+              "band", "aplauso", "crowd", "plateia", "holofote",
+              "spotlight", "show", "rock", "musica", "music", "song",
+              "cancao", "melodia", "melody"),
+}
+_STORY_GENRES: dict[str, tuple[str, ...]] = {
+    "festa": ("funk", "dance", "edm", "house", "techno", "disco",
+              "samba", "pagode", "axe", "forro", "piseiro"),
+    "palco": ("rock", "metal", "punk", "indie", "grunge", "hardcore"),
+    "cidade": ("jazz", "blues", "bossa", "mpb", "soul", "r&b", "rap",
+               "hip hop", "trap"),
+    "estrada": ("folk", "country", "americana", "bluegrass"),
+    "mar": ("reggae", "surf", "dub"),
+    "sonho": ("lo-fi", "lofi", "ambient", "chill", "piano",
+              "classical", "classica", "instrumental"),
+    "amor": ("romantico", "romantic", "bolero"),
+    "saudade": ("fado", "chorinho", "sertanejo", "modao"),
+}
+_ARTIST_GENRES: dict[str, list[str]] = {}
+
+
+def _story_hits(text: str, words: tuple[str, ...]) -> int:
+    t = " " + norm(text) + " "
+    return sum(1 for w in words if re.search(r"\b" + re.escape(w), t))
+
+
+def story_theme_for(title: str, artist: str, genres: list[str],
+                    lines: list) -> str:
+    """Tema da historia da musica (titulo/genero/letra inteira)."""
+    scores = {theme: 0 for theme in STORY_THEMES}
+    genre_text = " ".join(genres)
+    lyric_texts = [str(t) for _ms, t in (lines or [])]
+    for theme, words in _STORY_WORDS.items():
+        scores[theme] += 6 * _story_hits(title, words)
+        scores[theme] += 1 * _story_hits(artist, words)
+        # letra: conta versos com a palavra (teto pra refrão repetido
+        # nao esmagar o resto), peso menor que o titulo.
+        scores[theme] += min(12, sum(
+            1 for lt in lyric_texts if _story_hits(lt, words)))
+    for theme, words in _STORY_GENRES.items():
+        if genre_text:
+            scores[theme] += 2 * _story_hits(genre_text, words)
+    best = max(STORY_THEMES, key=lambda th: scores[th])
+    if scores[best] >= 2:
+        return best
+    # Sem pista forte: varia pela musica (hash estavel do titulo+
+    # artista), pra duas musicas diferentes nao contarem a mesma
+    # historia generica.
+    seed = norm(f"{title} {artist}")
+    return STORY_THEMES[sum(seed.encode()) % len(STORY_THEMES)]
+
+
+def story_scene_for(current: str, nxt: str, theme: str) -> str:
+    """Cena do verso: palavra forte do verso muda o capitulo."""
+    best, best_score = theme, 1
+    for cand, words in _STORY_WORDS.items():
+        score = 2 * _story_hits(current, words) + _story_hits(nxt, words)
+        if score > best_score:
+            best, best_score = cand, score
+    return best
+
+
+def _spotify_artist_genres(artist_id: str) -> list[str]:
+    """Generos do artista (cache; falha = lista vazia, sem travar)."""
+    if not artist_id:
+        return []
+    if artist_id in _ARTIST_GENRES:
+        return _ARTIST_GENRES[artist_id]
+    genres: list[str] = []
+    try:
+        token = _spotify_access_token()
+        if token:
+            req = urllib.request.Request(
+                f"https://api.spotify.com/v1/artists/{artist_id}",
+                headers={"Authorization": f"Bearer {token}",
+                         "User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            genres = [str(g) for g in data.get("genres") or []]
+    except Exception:  # noqa: BLE001 - genero e so um tempero do tema
+        genres = []
+    _ARTIST_GENRES[artist_id] = genres
+    return genres
+
+
 def spotify_frame_command() -> dict[str, Any] | None:
     """Quadro de letra do Spotify para a placa, ou None se pausado."""
     state = spotify_now_playing()
@@ -2819,10 +2986,22 @@ def spotify_frame_command() -> dict[str, Any] | None:
             int(int(state.get("duration_ms") or 0) / 1000))
         _SPOTIFY["lyrics_track_id"] = track_id
         _SPOTIFY["lyrics_lines"] = lines
+        _SPOTIFY["story_theme"] = story_theme_for(
+            str(state["title"]), str(state.get("artist") or ""),
+            _spotify_artist_genres(str(state.get("artist_id") or "")),
+            lines)
         LAST_LYRICS.update({"track": f"{state['title']} — {state.get('artist')}",
                             "lines": len(lines), "at": fmt_dt()})
         log.info("SPOTIFY tocando: %s — %s (letra %s linhas)",
                  state["title"], state.get("artist"), len(lines))
+        # v0.8.8: pre-traduz a faixa inteira em background (lotes),
+        # pra traducao ja estar pronta quando cada verso chegar.
+        if lines and not _looks_portuguese([str(t) for _m, t in lines[:12]]):
+            all_texts = [str(t).strip() for _m, t in lines if str(t).strip()]
+            def _pretranslate(texts=all_texts):
+                for i in range(0, len(texts), 8):
+                    _translate_window(texts[i:i + 8])
+            threading.Thread(target=_pretranslate, daemon=True).start()
     lines = _SPOTIFY["lyrics_lines"]
     # Compensacao do poll de 1,5s + entrega/desenho (ver constante).
     # Soma tambem o tempo gasto buscando a letra numa troca de faixa,
@@ -2846,8 +3025,15 @@ def spotify_frame_command() -> dict[str, Any] | None:
     next_in_ms = (max(0, int(lines[idx + 1][0]) - progress)
                   if idx + 1 < len(lines) else 0)
     translation, next_translation = lyric_translations(lines, idx)
+    theme = str(_SPOTIFY.get("story_theme") or "") or story_theme_for(
+        str(state["title"]), str(state.get("artist") or ""), [], lines)
     return {"action": "spotify", "id": track_id,
+            "story_theme": theme,
+            "story_scene": story_scene_for(str(current), str(nxt), theme),
+            "next_story_scene": story_scene_for(str(nxt), "", theme),
             "title": f"{state['title']} — {state.get('artist')}",
+            "artist": str(state.get("artist") or ""),
+            "song": str(state["title"]),
             "previous": previous, "current": current, "next": nxt,
             "translation": translation,
             "next_translation": next_translation,
@@ -2876,6 +3062,7 @@ def spotify_status() -> dict[str, Any]:
                 SPOTIFY_CLIENT_ID
                 and SPOTIFY_CLIENT_ID == SPOTIFY_CLIENT_SECRET),
             "lyrics_lead_ms": SPOTIFY_LYRICS_LEAD_MS,
+            "story_theme": _SPOTIFY.get("story_theme"),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
 
