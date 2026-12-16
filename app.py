@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.3"
+VERSION = "0.8.4"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -279,12 +279,20 @@ _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 def parse_lrc(synced: str, limit: int = 120) -> list[list[Any]]:
     lines: list[list[Any]] = []
+    # v0.8.4: algumas letras LRCLIB trazem [offset:+/-ms] (positivo =
+    # mostrar antes). Ignorar a etiqueta deixava a letra deslocada
+    # pelo offset inteiro; aplica no tempo de cada linha.
+    offset_ms = 0
+    m_off = re.search(r"\[offset:\s*([+-]?\d+)\s*\]", synced or "", re.I)
+    if m_off:
+        offset_ms = max(-10000, min(10000, int(m_off.group(1))))
     for raw in (synced or "").splitlines():
         m = _LRC_RE.match(raw.strip())
         if not m:
             continue
         frac = (m.group(3) or "0").ljust(3, "0")[:3]
-        ms = (int(m.group(1)) * 60 + int(m.group(2))) * 1000 + int(frac)
+        ms = max(0, (int(m.group(1)) * 60 + int(m.group(2))) * 1000
+                 + int(frac) - offset_ms)
         text = clean_text(m.group(4), 90)
         if text:
             lines.append([ms, text])
@@ -330,10 +338,22 @@ def fetch_synced_lyrics(title: str, artist: str = "", duration: int = 0) -> list
                 candidates.append(item)
 
     def exact_synced() -> bool:
-        return any(c.get("syncedLyrics")
-                   and norm(str(c.get("trackName") or "")) == norm(title)
-                   and (not artist or norm(str(c.get("artistName") or "")) == norm(artist))
-                   for c in candidates)
+        # v0.8.4: titulo/artista exatos nao bastam se a duracao nao
+        # casa -- o LRCLIB tem versoes da mesma musica com intro
+        # deslocada (ex.: "Lana" 172s x 182s, linhas 10s depois).
+        # Com duracao conhecida, so para de buscar quando houver
+        # candidata exata E com duracao perto da faixa tocada.
+        for c in candidates:
+            if not (c.get("syncedLyrics")
+                    and norm(str(c.get("trackName") or "")) == norm(title)
+                    and (not artist
+                         or norm(str(c.get("artistName") or "")) == norm(artist))):
+                continue
+            cand_duration = float(c.get("duration") or 0)
+            if not duration or not cand_duration \
+                    or abs(cand_duration - duration) <= 3:
+                return True
+        return False
 
     if artist:
         try:
@@ -402,6 +422,15 @@ def fetch_synced_lyrics(title: str, artist: str = "", duration: int = 0) -> list
                      scale, duration, best_duration)
     if result:
         _LYRICS_CACHE[cache_key] = [list(ln) for ln in result]
+        # Diagnostico da escolha (modo Spotify nao escalava e ficava
+        # null): duracao da letra x da faixa mostra offset de versao.
+        LAST_LYRICS.update({
+            "lyrics_duration": best_duration or None,
+            "track_duration": duration or None,
+            "sync_scale": (round(duration / best_duration, 4)
+                           if duration and best_duration
+                           and 0.97 <= duration / best_duration <= 1.03
+                           and abs(best_duration - duration) >= 2 else 1.0)})
     return result
 
 
@@ -2496,11 +2525,18 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # v0.8.3 (Joao 16/12: "ta funcionando mais ta meio atrasado a letra"):
 # a placa busca quadro a cada 1,5s, entao uma troca de linha espera
 # em media 750ms so pelo poll (ate 1,5s no pior caso), mais a entrega
-# HTTP e o desenho. Os +400ms da 0.8.0-0.8.2 compensavam so parte e
-# a linha entrava atrasada. +1100ms poe a troca, em media, perto do
-# instante cantado sem adiantar demais (no poll mais sortudo a linha
-# aparece no maximo ~0,5s antes, bem menos ruim que atrasar).
-SPOTIFY_LYRICS_LEAD_MS = 1100
+# HTTP e o desenho. Os +400ms da 0.8.0-0.8.2 compensavam so parte.
+# v0.8.4 (Joao 16/12 12:54, ja com +1100ms: "ai ta um pouco atrasado
+# a letra"): sobra atraso do progress_ms que a Web API reporta
+# (ele ja nasce um pouco velho) + TLS/entrega/desenho. +1600ms
+# compensa esse resto sem adiantar demais; ajustavel pela variavel
+# SPOTIFY_LYRICS_LEAD_MS no Render (0..3000) para o ajuste fino
+# final sem trocar o app.py de novo.
+try:
+    SPOTIFY_LYRICS_LEAD_MS = max(0, min(3000, int(
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "1600"))))
+except ValueError:
+    SPOTIFY_LYRICS_LEAD_MS = 1600
 # Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
 # sair de estado velho extrapolado; 0,9s garante consulta fresca a
 # cada poll da placa (40/min, tranquilo no limite da Web API).
