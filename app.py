@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -274,7 +274,6 @@ LAST_PLAY: dict[str, Any] = {"title": None, "duration_expected": None,
                              "mode": None, "first_byte_ms": None,
                              "downloaded_bytes": None}
 _LYRICS_CACHE: dict[str, list[list[Any]]] = {}
-LYRICS_LEAD_MS = int(os.environ.get("LYRICS_LEAD_MS", "3000"))
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 
@@ -522,11 +521,6 @@ def start_lyrics_fetch(play_id: str, track: Track, wanted_title: str = "",
     except Exception as exc:  # nunca derrubar o servico por letra
         log.warning("letra falhou (%s): %s", track.label, exc)
         lines = []
-    # Adianta a letra: a placa conta o tempo desde que recebe o comando,
-    # mas o audio (no celular) demora para comecar. Valor em ms, ajustavel
-    # pela variavel de ambiente LYRICS_LEAD_MS (padrao 3000).
-    if lines and LYRICS_LEAD_MS:
-        lines = [[max(0, int(ms) - LYRICS_LEAD_MS), text] for ms, text in lines]
     with REGISTRY_LOCK:
         LYRICS_REGISTRY[play_id] = {"lines": lines, "expires": time.time() + 3600}
         for key in [k for k, v in LYRICS_REGISTRY.items() if v["expires"] < time.time()]:
@@ -2539,13 +2533,19 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # SPOTIFY_LYRICS_LEAD_MS no Render (0..3000) para o ajuste fino
 # final sem trocar o app.py de novo.
 # v0.8.5 (Joao 16/12 13:02, ja com +1600ms: "letra ainda um pouco
-# atrasada"): +2100ms. Se adiantar demais, baixar pela variavel
-# SPOTIFY_LYRICS_LEAD_MS no Render (ex.: 1800) sem trocar o app.py.
+# atrasada"): +2100ms.
+# v0.8.6 (Joao 16/12 15:53, ja com +2100ms: "quando comeca o outro
+# verso ele demora 3 segundos para passar"): o progress_ms da Web
+# API nasce velho e a placa so via a troca no poll seguinte.
+# +3400ms e o quadro passa a levar next_in_ms: o firmware v24
+# troca para o verso seguinte sozinho, na hora, sem esperar poll.
+# Se adiantar demais, baixar pela variavel SPOTIFY_LYRICS_LEAD_MS
+# no Render (ex.: 2800) sem trocar o app.py.
 try:
-    SPOTIFY_LYRICS_LEAD_MS = max(0, min(3000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2100"))))
+    SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3400"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 2100
+    SPOTIFY_LYRICS_LEAD_MS = 3400
 # Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
 # sair de estado velho extrapolado; 0,9s garante consulta fresca a
 # cada poll da placa (40/min, tranquilo no limite da Web API).
@@ -2747,12 +2747,19 @@ def spotify_frame_command() -> dict[str, Any] | None:
     previous = lines[idx - 1][1] if idx > 0 else ""
     current = lines[idx][1] if idx >= 0 else ""
     nxt = lines[idx + 1][1] if idx + 1 < len(lines) else ""
+    # v0.8.6: ms ate o proximo verso (no relogio ja compensado).
+    # O firmware conta esse tempo localmente e troca a linha na
+    # hora certa, em vez de esperar o poll seguinte (era o atraso
+    # de ~3s na troca de verso). 0 = sem proximo verso conhecido.
+    next_in_ms = (max(0, int(lines[idx + 1][0]) - progress)
+                  if idx + 1 < len(lines) else 0)
     return {"action": "spotify", "id": track_id,
             "title": f"{state['title']} — {state.get('artist')}",
             "previous": previous, "current": current, "next": nxt,
             "progress_ms": progress,
             "duration_ms": int(state.get("duration_ms") or 0),
-            "lyrics_count": len(lines)}
+            "lyrics_count": len(lines),
+            "next_in_ms": next_in_ms}
 
 
 def spotify_status() -> dict[str, Any]:
