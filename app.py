@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2493,6 +2493,18 @@ SPOTIFY_REDIRECT_URI = os.getenv(
     "SPOTIFY_REDIRECT_URI", f"{PUBLIC_BASE_URL}/spotify/callback").strip()
 SPOTIFY_TOKEN_FILE = Path(os.getenv(
     "SPOTIFY_TOKEN_FILE", ROOT / "spotify_token.json"))
+# v0.8.3 (Joao 16/12: "ta funcionando mais ta meio atrasado a letra"):
+# a placa busca quadro a cada 1,5s, entao uma troca de linha espera
+# em media 750ms so pelo poll (ate 1,5s no pior caso), mais a entrega
+# HTTP e o desenho. Os +400ms da 0.8.0-0.8.2 compensavam so parte e
+# a linha entrava atrasada. +1100ms poe a troca, em media, perto do
+# instante cantado sem adiantar demais (no poll mais sortudo a linha
+# aparece no maximo ~0,5s antes, bem menos ruim que atrasar).
+SPOTIFY_LYRICS_LEAD_MS = 1100
+# Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
+# sair de estado velho extrapolado; 0,9s garante consulta fresca a
+# cada poll da placa (40/min, tranquilo no limite da Web API).
+SPOTIFY_STATE_CACHE_S = 0.9
 _SPOTIFY_LOCK = threading.Lock()
 _SPOTIFY: dict[str, Any] = {
     "access_token": "", "access_expires": 0.0,
@@ -2597,13 +2609,13 @@ def _spotify_access_token() -> str:
 
 
 def spotify_now_playing() -> dict[str, Any] | None:
-    """O que esta tocando na conta (cache 2s, progresso extrapolado)."""
+    """O que esta tocando na conta (cache curto, progresso extrapolado)."""
     token = _spotify_access_token()
     if not token:
         return None
     now = time.time()
     cached = _SPOTIFY["state_cache"]
-    if cached is not None and now - float(_SPOTIFY["state_at"]) < 2.0:
+    if cached is not None and now - float(_SPOTIFY["state_at"]) < SPOTIFY_STATE_CACHE_S:
         state = dict(cached)
     else:
         try:
@@ -2639,14 +2651,19 @@ def spotify_now_playing() -> dict[str, Any] | None:
                 "progress_ms": int(data.get("progress_ms") or 0),
             }
         _SPOTIFY["state_cache"] = dict(state)
-        _SPOTIFY["state_at"] = now
+        # v0.8.3: ancora o progresso na CHEGADA da resposta, nao no
+        # inicio da consulta (antes o quadro fresco saia atrasado pelo
+        # tempo da chamada ao Spotify e o cache extrapolava de um
+        # ponto errado, oscilando a sincronia).
+        _SPOTIFY["state_at"] = time.time()
         _SPOTIFY["connected"] = True
         _SPOTIFY["last_error"] = None
     if state.get("is_playing"):
         # Extrapola entre consultas: a placa recebe o progresso de
-        # agora, nao o de ate 2s atras (letra no tempo).
-        state["progress_ms"] = int(state.get("progress_ms") or 0) + int(
-            (now - float(_SPOTIFY["state_at"])) * 1000)
+        # agora, nao o da ultima consulta (letra no tempo).
+        elapsed_ms = max(0, int(
+            (time.time() - float(_SPOTIFY["state_at"])) * 1000))
+        state["progress_ms"] = int(state.get("progress_ms") or 0) + elapsed_ms
     _SPOTIFY["now"] = (f"{state.get('title')} — {state.get('artist')}"
                        if state.get("is_playing") else None)
     return state
@@ -2655,6 +2672,7 @@ def spotify_now_playing() -> dict[str, Any] | None:
 def spotify_frame_command() -> dict[str, Any] | None:
     """Quadro de letra do Spotify para a placa, ou None se pausado."""
     state = spotify_now_playing()
+    state_at = time.time()
     if not state or not state.get("is_playing") or not state.get("title"):
         return None
     track_id = str(state.get("track_id") or "")
@@ -2669,8 +2687,12 @@ def spotify_frame_command() -> dict[str, Any] | None:
         log.info("SPOTIFY tocando: %s — %s (letra %s linhas)",
                  state["title"], state.get("artist"), len(lines))
     lines = _SPOTIFY["lyrics_lines"]
-    # +400 ms: latencia do poll/desenho, linha entra quando e cantada.
-    progress = int(state.get("progress_ms") or 0) + 400
+    # Compensacao do poll de 1,5s + entrega/desenho (ver constante).
+    # Soma tambem o tempo gasto buscando a letra numa troca de faixa,
+    # senao o primeiro quadro da musica nova ja nasce atrasado.
+    progress = (int(state.get("progress_ms") or 0)
+                + SPOTIFY_LYRICS_LEAD_MS
+                + max(0, int((time.time() - state_at) * 1000)))
     idx = -1
     for i, (ms, _text) in enumerate(lines):
         if int(ms) <= progress:
@@ -2706,6 +2728,7 @@ def spotify_status() -> dict[str, Any]:
             "id_equals_secret": bool(
                 SPOTIFY_CLIENT_ID
                 and SPOTIFY_CLIENT_ID == SPOTIFY_CLIENT_SECRET),
+            "lyrics_lead_ms": SPOTIFY_LYRICS_LEAD_MS,
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
 
