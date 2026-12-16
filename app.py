@@ -53,7 +53,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.7.11"
+VERSION = "0.7.12"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -983,6 +983,62 @@ def openverse_search(query: str, limit: int = 10) -> list[Track]:
     return out
 
 
+# v0.7.12 (Joao 16/12: Kamaitachi brasileiro nao achava e tocava
+# cantor gringo): o pedido falado vem com descritor ("Chamas, do
+# cantor brasileiro Kamaitachi"). As palavras "cantor brasileiro"
+# derrubavam a cobertura do metadado canonico (<0.6), poluiam a
+# busca nas fontes ("Cantor Pitanga" ganhava ponto) e, sem titulo/
+# artista conhecidos, qualquer faixa completa sem relacao vencia a
+# previa oficial do artista certo. Descritor sai da busca; titulo e
+# artista explicitos sao extraidos do padrao falado.
+_DESCRIPTOR_RE = re.compile(
+    r"\b(?:do|da|de)?\s*(?:cantor|cantora|artista|banda|grupo|duo)\s+"
+    r"(?:brasileiro|brasileira|brasileiros|brasileiras)\b"
+    r"|\b(?:cantor|cantora|artista)\s+(?:brasileiro|brasileira)\b"
+    r"|\b(?:brasileiro|brasileira)\b", re.I)
+
+
+def strip_descriptors(query: str) -> str:
+    cleaned = _DESCRIPTOR_RE.sub(" ", query or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-")
+    return cleaned or (query or "").strip()
+
+
+def parse_specific_query(query: str) -> tuple[str, str]:
+    """(titulo, artista) do padrao falado; ('', artista) se so artista."""
+    q = clean_text(query or "", 160).strip(" .")
+    m = re.match(r"^(?:toca|tocar|poe|coloca|quero ouvir|quero)\s+(.+)$", q, re.I)
+    if m:
+        q = m.group(1).strip()
+    # "uma musica do Kamaitachi" / "musica da Legiao Urbana"
+    m = re.match(r"^(?:uma\s+)?(?:musica|música|cancao|canção)\s+"
+                 r"(?:do|da|de|dos|das)\s+(?:cantor\s+|cantora\s+|artista\s+|banda\s+)?"
+                 r"(?:brasileiro\s+|brasileira\s+)?(.+)$", q, re.I)
+    if m:
+        return "", strip_descriptors(m.group(1))
+    # "Chamas do cantor brasileiro Kamaitachi" /
+    # "Lucidez cantor brasileiro Kamaitachi"
+    m = re.match(r"^(.+?)\s+(?:do|da|de)\s+(?:cantor|cantora|artista|banda)\s+"
+                 r"(?:brasileiro\s+|brasileira\s+)?(.+)$", q, re.I)
+    if not m:
+        m = re.match(r"^(.+?)\s+(?:cantor|cantora|artista)\s+"
+                     r"(?:brasileiro|brasileira)\s+(.+)$", q, re.I)
+    if m:
+        return strip_descriptors(m.group(1)), strip_descriptors(m.group(2))
+    return "", ""
+
+
+def _tokens(text: str) -> set[str]:
+    return set(norm(text).split())
+
+
+def _name_match(wanted: str, actual: str) -> bool:
+    """Casa por palavras inteiras (subconjunto), nunca por pedaco:
+    "Lucid" nao casa "Lucidez"; "Chamas" casa "Chamas Da Vida"."""
+    w, a = _tokens(wanted), _tokens(actual)
+    return bool(w and a and (w <= a or a <= w))
+
+
 _CANONICAL_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -996,6 +1052,7 @@ def canonical_metadata(query: str) -> dict[str, Any]:
     (busca publica); o audio continua vindo das fontes legais.
     Valida que titulo+artista casam com as palavras do pedido.
     """
+    query = strip_descriptors(query)
     key = norm(query)
     if not key:
         return {}
@@ -1004,7 +1061,8 @@ def canonical_metadata(query: str) -> dict[str, Any]:
     result: dict[str, Any] = {}
     try:
         data = http_json(qs("https://itunes.apple.com/search",
-                            {"term": query, "media": "music", "limit": 5}),
+                            {"term": query, "media": "music", "limit": 8,
+                             "country": "BR"}),
                          timeout=8)
         q_words = {w for w in key.split() if len(w) > 2}
         best, best_cov = None, 0.0
@@ -1031,11 +1089,27 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
     # v0.7.4: varias variantes por fonte. Busca so "titulo artista"
     # perdia versoes completas que aparecem buscando so o titulo
     # (ex.: "Tempo Perdido" completa no Audius) ou so o artista.
-    canonical = {}
-    if not title or not artist:
-        canonical = canonical_metadata(query)
-        title = title or canonical.get("title", "")
-        artist = artist or canonical.get("artist", "")
+    # v0.7.12: descritor fora da busca e titulo/artista do padrao
+    # falado antes do metadado (artista explicito do Joao manda).
+    parsed_title, parsed_artist = parse_specific_query(query)
+    query = strip_descriptors(query)
+    title = title or parsed_title
+    artist = artist or parsed_artist
+    canonical = canonical_metadata(query)
+    # Titulo curto falado ("Chamas") vira o canonico completo
+    # ("Chamas Da Vida") quando um contem o outro por palavras.
+    if canonical.get("title") and (not title
+                                   or _name_match(title, canonical["title"])) \
+            and (not artist or not canonical.get("artist")
+                 or _name_match(artist, canonical["artist"])):
+        title = canonical["title"]
+    if canonical.get("artist") and not artist:
+        artist = canonical["artist"]
+    # Pedido so pelo artista ("Kamaitachi"): o canonico devolve
+    # a faixa mais famosa dele; isso nao vira titulo pedido,
+    # senao cover homonimo de "Lana" passaria como a musica.
+    if artist and norm(query) == norm(artist) and not parsed_title:
+        title = ""
     variants = []
     for v in (query, title, f"{artist} {title}".strip(), f"{title} {artist}".strip()):
         v = clean_text(v, 120)
@@ -1069,6 +1143,8 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         jobs.append(lambda: deezer_preview_search(query, 5))
         if title and artist:
             jobs.append(lambda: deezer_preview_search(f"{title} {artist}", 5))
+        if artist and not title:
+            jobs.append(lambda: deezer_preview_search(artist, 8))
     tracks = collect_jobs(jobs, timeout=18)
     seen: set[tuple[str, str, bool]] = set()
     ranked = []
@@ -1079,6 +1155,30 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
             continue
         seen.add(key)
         ranked.append(track)
+
+    # v0.7.12 trava de relevancia: pedido especifico com titulo e/ou
+    # artista conhecidos NUNCA cai em faixa sem relacao (Kamaitachi
+    # virava "Run Lab Dub -- Alrucini" completa e vencia a previa
+    # oficial do Kamaitachi). Passa quem e do artista pedido, quem
+    # tem o titulo pedido (cover/versao) ou cita o artista no titulo.
+    if title or artist:
+        def relevant(t: Track) -> bool:
+            artist_match = bool(artist and _name_match(artist, t.artist))
+            title_match = bool(title and _name_match(title, t.title))
+            # Citar o artista no titulo so conta junto de alguma
+            # palavra do titulo pedido -- senao "Kamaitachi" do
+            # Sepultura passaria num pedido de Chamas do Kamaitachi.
+            cites_artist = bool(artist and _tokens(artist) <= _tokens(t.title)
+                                and (_tokens(title) & _tokens(t.title)
+                                     if title else "cover" in norm(t.title)))
+            if title and artist:
+                return artist_match or title_match or cites_artist
+            return artist_match or cites_artist if artist else title_match
+        gated = [t for t in ranked if relevant(t)]
+        if len(gated) != len(ranked):
+            log.info("trava de relevancia: %s/%s faixas de %r ficaram",
+                     len(gated), len(ranked), query)
+        ranked = gated
 
     # Ranking v0.7.4 (Joao: "ta tocando so 30 segundos"): versao
     # COMPLETA do titulo pedido (cover/remix/outro artista, anunciada
@@ -1159,9 +1259,28 @@ def search_all(query: str, title: str = "", artist: str = "", limit: int = 8,
         log.info("topo foi previa (%s); segunda passada completa por titulo", pv.label)
         extra = search_all(f"{pv.title} {pv.artist}".strip(), pv.title, pv.artist,
                            limit=limit, allow_preview=False)
-        full = [t for t in extra if is_full_song(t)]
+        # v0.7.12: so completa DO TITULO da previa assume o lugar
+        # dela; outra musica do mesmo artista nao rouba o pedido.
+        full = [t for t in extra if is_full_song(t)
+                and _name_match(pv.title, t.title)]
         if full:
             return (full + ranked)[:limit]
+    # v0.7.12: nada relevante nas fontes completas/previa do titulo
+    # (ex.: "Lucidez" do Kamaitachi nao existe no catalogo): cai
+    # para a previa oficial de outra musica DO ARTISTA CERTO, com
+    # anuncio honesto no call_tool -- nunca cantor sem relacao.
+    if allow_preview and artist and (not ranked or (title and not any(
+            _name_match(title, t.title) for t in ranked))):
+        try:
+            previews = [t for t in deezer_preview_search(artist, 8)
+                        if _name_match(artist, t.artist)]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("previa do artista falhou: %s", exc)
+            previews = []
+        if previews:
+            log.info("fallback: previa oficial de %s (%s)",
+                     artist, previews[0].label)
+            return (previews + ranked)[:limit]
     return ranked[:limit]
 
 GENRE_TERMS = {
@@ -1411,12 +1530,16 @@ def _queue_build(seed_title: str, seed_artist: str, genre: str = "") -> None:
             if rnd is not None:
                 candidates.append(rnd)
         # Mesmo artista primeiro; titulo parecido com o da semente
-        # (outra versao da mesma musica) por ultimo.
-        artist_words = {w for w in norm(seed_artist).split() if len(w) > 2}
+        # (outra versao da mesma musica) por ultimo. v0.7.12: vale o
+        # campo ARTISTA, nao o rotulo -- "Kamaitachi" do Sepultura
+        # (titulo = nome do artista pedido) nao entra na fila.
+        if seed_artist:
+            candidates = [t for t in candidates
+                          if not (norm(t.title) == norm(seed_artist)
+                                  and not _name_match(seed_artist, t.artist))]
         def queue_score(t: Track) -> float:
-            label = norm(t.label)
-            score = 10.0 * len(artist_words & set(label.split()))
-            if "cover" in label:
+            score = 50.0 if seed_artist and _name_match(seed_artist, t.artist) else 0.0
+            if "cover" in norm(t.title):
                 score += 3
             if norm(seed_title) and norm(seed_title) in norm(t.title):
                 score -= 20
@@ -1741,10 +1864,23 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         allow_preview = bool(args.get("allow_preview", ALLOW_PREVIEW_DEFAULT))
         wanted_title = str(args.get("title") or "")
         wanted_artist = str(args.get("artist") or "")
-        if not wanted_title or not wanted_artist:
-            canonical = canonical_metadata(query)
-            wanted_title = wanted_title or canonical.get("title", "")
-            wanted_artist = wanted_artist or canonical.get("artist", "")
+        # v0.7.12: padrao falado ("Chamas do cantor brasileiro
+        # Kamaitachi") vira titulo/artista explicitos; descritor
+        # nao entra na busca nem no anuncio.
+        parsed_title, parsed_artist = parse_specific_query(query)
+        query = strip_descriptors(query)
+        wanted_title = wanted_title or parsed_title
+        wanted_artist = wanted_artist or parsed_artist
+        canonical = canonical_metadata(query)
+        if canonical.get("title") and (not wanted_title
+                                       or _name_match(wanted_title, canonical["title"])) \
+                and (not wanted_artist or not canonical.get("artist")
+                     or _name_match(wanted_artist, canonical["artist"])):
+            wanted_title = canonical["title"]
+        wanted_artist = wanted_artist or canonical.get("artist", "")
+        if wanted_artist and norm(query) == norm(wanted_artist) \
+                and not parsed_title:
+            wanted_title = ""
         tracks = search_all(query, wanted_title, wanted_artist,
                             limit=8, allow_preview=allow_preview)
         if not tracks:
@@ -1756,7 +1892,15 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         # completa (anuncio/letra nao bateriam).
         fallbacks = [t for t in alive[1:] if not t.preview][:3] \
             if not track.preview else []
-        if track.preview:
+        if wanted_title and not _name_match(wanted_title, track.title):
+            # v0.7.12: nao achou a musica pedida; o que toca e a
+            # mais proxima do artista certo, dito com todas as letras.
+            kind = "a prévia oficial de 30 segundos" if track.preview \
+                else "uma versão completa"
+            spoken = (f"Não encontrei {wanted_title} de {wanted_artist} "
+                      f"nos catálogos que consigo tocar. Tocando {kind} "
+                      f"de {track.label}, do mesmo artista.")
+        elif track.preview:
             spoken = (f"Só achei a prévia oficial de 30 segundos de {track.label}; "
                       "não é a música completa e vai sem letra, porque a prévia "
                       "começa no meio da música.")
