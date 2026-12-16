@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2532,11 +2532,14 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # compensa esse resto sem adiantar demais; ajustavel pela variavel
 # SPOTIFY_LYRICS_LEAD_MS no Render (0..3000) para o ajuste fino
 # final sem trocar o app.py de novo.
+# v0.8.5 (Joao 16/12 13:02, ja com +1600ms: "letra ainda um pouco
+# atrasada"): +2100ms. Se adiantar demais, baixar pela variavel
+# SPOTIFY_LYRICS_LEAD_MS no Render (ex.: 1800) sem trocar o app.py.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(3000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "1600"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2100"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 1600
+    SPOTIFY_LYRICS_LEAD_MS = 2100
 # Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
 # sair de estado velho extrapolado; 0,9s garante consulta fresca a
 # cada poll da placa (40/min, tranquilo no limite da Web API).
