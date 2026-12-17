@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.15"
+VERSION = "0.9.17"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -277,7 +277,49 @@ _LYRICS_CACHE: dict[str, list[list[Any]]] = {}
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 
-def parse_lrc(synced: str, limit: int = 120) -> list[list[Any]]:
+def normalize_lyric_lines(lines: list[list[Any]],
+                          limit: int = 240) -> list[list[Any]]:
+    """Valida a linha do tempo sem descartar verso cantado.
+
+    0.9.17 (video 17/12: um verso sumia e o seguinte entrava no
+    tempo certo): LRC fora de ordem e ordenado de forma estavel;
+    duplicata exata (mesmo tempo+texto) vira uma so; textos
+    diferentes no MESMO timestamp sao juntados no mesmo verso
+    quando cabem, em vez de o quadro escolher so o ultimo e
+    pular o primeiro. Se nao couberem juntos, ficam os dois com
+    o mesmo tempo e a fila do firmware mostra um depois do
+    outro com tempo minimo. Tempos nunca voltam atras.
+    """
+    cleaned: list[tuple[int, int, str]] = []
+    for order, item in enumerate(lines or []):
+        try:
+            ms = max(0, int(item[0]))
+            text = clean_text(str(item[1]), 90)
+        except Exception:  # noqa: BLE001 - linha invalida nao derruba a letra
+            continue
+        if text:
+            cleaned.append((ms, order, text))
+    cleaned.sort(key=lambda x: (x[0], x[1]))
+    out: list[list[Any]] = []
+    seen_exact: set[tuple[int, str]] = set()
+    for ms, _order, text in cleaned:
+        exact = (ms, norm(text))
+        if exact in seen_exact:
+            continue
+        seen_exact.add(exact)
+        if out and int(out[-1][0]) == ms:
+            joined = clean_text(f"{out[-1][1]} {text}", 90)
+            # clean_text trunca em 90: so junta se nada se perder.
+            if len(str(out[-1][1])) + 1 + len(text) <= 90:
+                out[-1][1] = joined
+                continue
+        out.append([ms, text])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def parse_lrc(synced: str, limit: int = 240) -> list[list[Any]]:
     lines: list[list[Any]] = []
     # v0.8.4: algumas letras LRCLIB trazem [offset:+/-ms] (positivo =
     # mostrar antes). Ignorar a etiqueta deixava a letra deslocada
@@ -287,17 +329,31 @@ def parse_lrc(synced: str, limit: int = 120) -> list[list[Any]]:
     if m_off:
         offset_ms = max(-10000, min(10000, int(m_off.group(1))))
     for raw in (synced or "").splitlines():
-        m = _LRC_RE.match(raw.strip())
-        if not m:
+        raw = raw.strip()
+        # 0.9.17: uma linha pode trazer varios timestamps
+        # ([00:10][01:10] verso repetido). O parser antigo lia so
+        # o primeiro e a repeticao nunca aparecia.
+        stamps: list[int] = []
+        rest = raw
+        while True:
+            m = _LRC_RE.match(rest)
+            if not m:
+                break
+            frac = (m.group(3) or "0").ljust(3, "0")[:3]
+            stamps.append(max(0, (int(m.group(1)) * 60
+                                  + int(m.group(2))) * 1000
+                              + int(frac) - offset_ms))
+            rest = m.group(4).strip()
+            if not rest.startswith("["):
+                break
+        if not stamps:
             continue
-        frac = (m.group(3) or "0").ljust(3, "0")[:3]
-        ms = max(0, (int(m.group(1)) * 60 + int(m.group(2))) * 1000
-                 + int(frac) - offset_ms)
-        text = clean_text(m.group(4), 90)
+        # LRC aprimorado traz <mm:ss.xx> por palavra: fora com eles.
+        rest = re.sub(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>", "", rest)
+        text = clean_text(rest, 90)
         if text:
-            lines.append([ms, text])
-    lines.sort(key=lambda x: x[0])
-    return lines[:limit]
+            lines.extend([ms, text] for ms in stamps)
+    return normalize_lyric_lines(lines, limit)
 
 
 def _lyrics_clean_name(text: str) -> str:
@@ -414,7 +470,8 @@ def fetch_synced_lyrics(title: str, artist: str = "", duration: int = 0) -> list
         # escalar pioraria em vez de corrigir o andamento.
         scale = duration / best_duration
         if 0.97 <= scale <= 1.03:
-            result = [[max(0, int(round(ms * scale))), text] for ms, text in result]
+            result = normalize_lyric_lines(
+                [[max(0, int(round(ms * scale))), text] for ms, text in result])
             LAST_LYRICS.update({"sync_scale": round(scale, 4),
                                 "lyrics_duration": best_duration,
                                 "track_duration": duration})
@@ -2593,6 +2650,13 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # adiantado ainda em algumas partes): lead 3200 -> 3000 (-200ms).
 # 0.9.14 (17/12, Joao: pequeno atraso): lead 3000 -> 3100 (+100ms).
 # 0.9.15 (17/12, Joao: um pouco a frente): lead 3100 -> 3050 (-50ms).
+# 0.9.16 (17/12, Joao: ainda adiantando quase 2 segundos):
+# lead 3050 -> 1550 (-1500ms). DESCARTADA sem uso: o video
+# mostrou que nao era adiantamento geral -- um verso era
+# PULADO e o seguinte entrava no tempo certo.
+# 0.9.17: lead volta a 3050 e a correcao e fila de versos
+# (servico manda os proximos; firmware v64 mostra todos em
+# sequencia com tempo minimo, sem salto).
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
         os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3050"))))
@@ -3293,9 +3357,9 @@ def spotify_frame_command() -> dict[str, Any] | None:
         return None
     track_id = str(state.get("track_id") or "")
     if track_id != _SPOTIFY["lyrics_track_id"]:
-        lines = fetch_synced_lyrics(
+        lines = normalize_lyric_lines(fetch_synced_lyrics(
             str(state["title"]), str(state.get("artist") or ""),
-            int(int(state.get("duration_ms") or 0) / 1000))
+            int(int(state.get("duration_ms") or 0) / 1000)))
         _SPOTIFY["lyrics_track_id"] = track_id
         _SPOTIFY["lyrics_lines"] = lines
         _SPOTIFY["story_theme"] = story_theme_for(
@@ -3348,7 +3412,31 @@ def spotify_frame_command() -> dict[str, Any] | None:
     translation, next_translation = lyric_translations(lines, idx)
     theme = str(_SPOTIFY.get("story_theme") or "") or story_theme_for(
         str(state["title"]), str(state.get("artist") or ""), [], lines)
+    # 0.9.17: fila local anti-pulo. O quadro antigo levava so
+    # current/next; se um verso era curto ou o poll atrasava, o
+    # quadro seguinte ja trazia o verso DEPOIS dele e o do meio
+    # nunca aparecia (video 17/12). Agora vao o atual e os 7
+    # seguintes com tempo absoluto; o firmware v64 enfileira e
+    # mostra TODOS em sequencia, com tempo minimo por verso.
+    queue = []
+    for qi in range(max(0, idx), min(len(lines), max(0, idx) + 8)):
+        q_start = int(lines[qi][0])
+        q_end = (int(lines[qi + 1][0]) if qi + 1 < len(lines)
+                 else int(state.get("duration_ms") or 0))
+        q_translation, _ = lyric_translations(lines, qi)
+        queue.append({
+            "index": qi, "start_ms": q_start, "end_ms": q_end,
+            "text": str(lines[qi][1]),
+            "previous": str(lines[qi - 1][1]) if qi > 0 else "",
+            "next": str(lines[qi + 1][1]) if qi + 1 < len(lines) else "",
+            "translation": q_translation,
+            "story_scene": story_scene_for(
+                str(lines[qi][1]),
+                str(lines[qi + 1][1]) if qi + 1 < len(lines) else "",
+                theme),
+            "kin": _kin_item(qi)})
     return {"action": "spotify", "id": track_id,
+            "line_index": idx, "queue": queue,
             "story_theme": theme,
             "story_scene": story_scene_for(str(current), str(nxt), theme),
             "next_story_scene": story_scene_for(str(nxt), "", theme),
