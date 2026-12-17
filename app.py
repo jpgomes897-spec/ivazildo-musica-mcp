@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.11"
+VERSION = "0.9.12"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2578,11 +2578,22 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # lead 3700, meio-termo. Firmware nao soma nada.
 # 0.9.11 (17/12, Joao: 3700 ainda muito a frente):
 # lead 3550 (-150ms). Firmware nao soma nada.
+# 0.9.12 (17/12, auditoria ponta a ponta, letra ainda a frente):
+# DUPLA COMPENSACAO achada: (1) o servico ignorava o campo
+# timestamp do Spotify e ancorava o progress_ms na chegada,
+# como se ele fosse "de agora"; (2) o firmware somava RTT/2
+# inteiro, mas o RTT inclui a consulta do servico ao Spotify
+# ANTES de gerar o quadro, entao o progress ja nascia fresco
+# no fim da requisicao e o RTT/2 adiantava de novo (variavel,
+# por isso ora adiantava ora atrasava). Correcao: servico usa
+# timestamp (idade real do progress, teto 3s), firmware v60
+# limita a compensacao de entrega a 150ms, e o lead cai para
+# 3200ms (so o atraso de reporte do aparelho/Bluetooth).
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3550"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3200"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 3550
+    SPOTIFY_LYRICS_LEAD_MS = 3200
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
@@ -2830,6 +2841,17 @@ def spotify_now_playing() -> dict[str, Any] | None:
                                 for a in item.get("artists") or [] if a.get("name"))
             artist_ids = [str(a.get("id") or "")
                           for a in item.get("artists") or [] if a.get("id")]
+            # 0.9.12: progress_ms vale para o instante do campo
+            # timestamp (epoch ms), nao para a chegada aqui.
+            # Soma a idade real (teto 3s contra timestamp velho
+            # de pausa/troca) para ancorar o relogio no ponto
+            # certo; sem timestamp, idade 0 (comportamento antigo).
+            _ts = int(data.get("timestamp") or 0)
+            _age_ms = 0
+            if _ts > 0 and data.get("is_playing"):
+                _age_ms = max(0, min(3000,
+                                     int(time.time() * 1000) - _ts))
+            _SPOTIFY["progress_age_ms"] = _age_ms
             state = {
                 "is_playing": bool(data.get("is_playing")),
                 "track_id": str(item.get("id") or ""),
@@ -2837,7 +2859,7 @@ def spotify_now_playing() -> dict[str, Any] | None:
                 "artist": artists,
                 "artist_id": artist_ids[0] if artist_ids else "",
                 "duration_ms": int(item.get("duration_ms") or 0),
-                "progress_ms": int(data.get("progress_ms") or 0),
+                "progress_ms": int(data.get("progress_ms") or 0) + _age_ms,
             }
         _SPOTIFY["state_cache"] = dict(state)
         # v0.8.3: ancora o progresso na CHEGADA da resposta, nao no
@@ -3361,6 +3383,7 @@ def spotify_status() -> dict[str, Any]:
             "track_offset_ms": track_offset_ms(str(_SPOTIFY.get("lyrics_track_id") or "")),
             "tracks_with_offset": len(_TRACK_OFFSETS),
             "progress_jitter_ms": list(_JITTER[-12:]),
+            "progress_age_ms": _SPOTIFY.get("progress_age_ms"),
             "story_theme": _SPOTIFY.get("story_theme"),
             "kin_signature": (_SPOTIFY.get("kin_pack") or {}).get("signature"),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
