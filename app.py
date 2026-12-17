@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.4"
+VERSION = "0.9.6"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -1969,6 +1969,8 @@ def tool_defs() -> list[dict[str, Any]]:
          "inputSchema": obj({})},
         {"name": "cancel_reminder", "description": "Cancelar um lembrete marcado, pelo texto (ex.: roupa da máquina) ou pelo código. Sem texto/código, cancela o próximo. Use para 'cancela o lembrete', 'não precisa mais lembrar'.",
          "inputSchema": obj({"text": s, "id": s})},
+        {"name": "adjust_lyrics_sync", "description": "Ajustar a sincronia da letra do Spotify na tela, só para a música atual (fica salvo). Use quando disserem que a letra está ATRASADA (direction=adiantar) ou ADIANTADA/à frente (direction=atrasar). ms é opcional (padrão 300; use 1000 se disserem 'muito'). reset=true zera o ajuste. Confirme curto.",
+         "inputSchema": obj({"direction": s, "ms": {"type": "integer"}, "reset": {"type": "boolean"}})},
         {"name": "get_current_datetime", "description": "Data e hora atuais no Brasil. Use para hoje, agora, dia da semana e qualquer referência à data atual.",
          "inputSchema": obj({})},
     ]
@@ -2124,6 +2126,19 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         set_pending_command({"action": "stop"})
         log.info("stop_music registrou comando de parada; aguardando a placa buscar em /device/next")
         return text_result("Parei a música.")
+    if name == "adjust_lyrics_sync":
+        if args.get("reset"):
+            res = spotify_nudge(reset=True)
+        else:
+            ms = abs(int(args.get("ms") or 300))
+            sign = -1 if "atras" in str(args.get("direction") or "").lower() else 1
+            res = spotify_nudge(delta_ms=sign * ms)
+        if not res.get("ok"):
+            return text_result("Não tem música do Spotify tocando agora.", error=True)
+        off = int(res["offset_ms"])
+        return text_result("Zerei o ajuste da letra." if not off else
+                           f"Ajustei a letra: agora {abs(off)/1000:.1f}s "
+                           f"{'mais cedo' if off > 0 else 'mais tarde'} nesta música.")
     if name == "get_news":
         topic = str(args.get("topic") or "geral")
         items = get_news(topic=topic, query=str(args.get("query") or ""), scope=str(args.get("scope") or ""),
@@ -2552,11 +2567,16 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # vezes) e 4700 da v39 ("muito a frente"). Firmware v44 tambem
 # anda os pedacos do verso um tico mais rapido e faz poll de
 # 350ms. Ajuste fino final: variavel SPOTIFY_LYRICS_LEAD_MS.
+# v0.9.5 (Joao 17/12 00:13, ja com +4400ms: "ainda ta meio
+# atrasado a letra"): +4550ms, entre 4400 e os 4700 que foram
+# muito a frente. Firmware v46: pedacos um tico mais rapidos
+# (11/7/5/4/4 ticks) e poll de 300ms, sem adiantar o verso
+# inteiro. Ajuste fino: variavel SPOTIFY_LYRICS_LEAD_MS.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "4400"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "4550"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 4400
+    SPOTIFY_LYRICS_LEAD_MS = 4550
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
@@ -2581,6 +2601,105 @@ if not _SPOTIFY["refresh_token"]:
             json.loads(SPOTIFY_TOKEN_FILE.read_text()).get("refresh_token") or "")
     except Exception:  # noqa: BLE001
         pass
+
+
+# v0.9.6 (Joao 17/12: "a letra ou adianta ou atrasa"): a constante unica
+# SPOTIFY_LYRICS_LEAD_MS foi subindo na tentativa e erro (400 -> 4550) e
+# nunca fecha, porque o erro NAO e constante:
+#  1) cada consulta ao Spotify devolve um progress_ms com jitter proprio
+#     (o quadro "pula" um pouco pra frente/tras a cada poll);
+#  2) cada musica tem um offset diferente (a letra do LRCLIB e de outra
+#     versao/masterizacao; intro, remaster, ao vivo).
+# Correcao: (a) RELOGIO LOCAL suavizado: o servico guarda um ancora
+# (progresso, instante) e anda com o relogio do servidor; cada consulta
+# nova so empurra a ancora devagar (SPOTIFY_SLEW, max SPOTIFY_SLEW_MAX_MS
+# por consulta). Salto > SPOTIFY_SEEK_JUMP_MS = seek/retomada: reancora.
+# (b) AJUSTE POR MUSICA, salvo em arquivo: pagina /spotify/sync (botoes
+# +/-), endpoint /spotify/nudge?ms=300 e tool de voz adjust_lyrics_sync.
+# O LEAD global continua como base; o ajuste por musica soma em cima.
+SPOTIFY_OFFSETS_FILE = Path(os.getenv(
+    "SPOTIFY_OFFSETS_FILE", ROOT / "spotify_offsets.json"))
+SPOTIFY_SEEK_JUMP_MS = 2500
+SPOTIFY_SLEW = 0.15
+SPOTIFY_SLEW_MAX_MS = 120
+SPOTIFY_TRACK_OFFSET_LIMIT_MS = 6000
+_TRACK_OFFSETS: dict[str, int] = {}
+try:
+    _TRACK_OFFSETS = {str(k): int(v) for k, v in
+                      json.loads(SPOTIFY_OFFSETS_FILE.read_text()).items()}
+except Exception:  # noqa: BLE001
+    pass
+_CLOCK: dict[str, Any] = {"track_id": "", "progress": 0.0, "at": 0.0,
+                          "playing": False}
+_JITTER: list[int] = []   # erro (ms) de cada consulta contra o relogio local
+
+
+def _save_offsets() -> None:
+    try:
+        SPOTIFY_OFFSETS_FILE.write_text(json.dumps(_TRACK_OFFSETS))
+    except Exception:  # noqa: BLE001
+        log.warning("nao consegui guardar os ajustes de letra por musica")
+
+
+def track_offset_ms(track_id: str) -> int:
+    return int(_TRACK_OFFSETS.get(track_id, 0))
+
+
+def spotify_nudge(delta_ms: int | None = None, set_ms: int | None = None,
+                  reset: bool = False) -> dict[str, Any]:
+    """Ajusta a sincronia da musica ATUAL. + = letra aparece mais cedo."""
+    tid = str(_SPOTIFY.get("lyrics_track_id") or "")
+    if not tid:
+        return {"ok": False, "error": "nenhuma musica do Spotify ativa"}
+    lim = SPOTIFY_TRACK_OFFSET_LIMIT_MS
+    cur = track_offset_ms(tid)
+    if reset:
+        new = 0
+    elif set_ms is not None:
+        new = set_ms
+    else:
+        new = cur + int(delta_ms or 0)
+    new = max(-lim, min(lim, int(new)))
+    if new:
+        _TRACK_OFFSETS[tid] = new
+    else:
+        _TRACK_OFFSETS.pop(tid, None)
+    _save_offsets()
+    log.info("LETRA ajuste por musica %s: %+dms (era %+dms)", tid, new, cur)
+    return {"ok": True, "track_id": tid, "track": LAST_LYRICS.get("track"),
+            "offset_ms": new, "previous_ms": cur,
+            "lead_ms": SPOTIFY_LYRICS_LEAD_MS}
+
+
+def _clock_update(state: dict[str, Any], t_arrival: float) -> None:
+    """Atualiza o relogio local com uma consulta NOVA ao Spotify."""
+    c = _CLOCK
+    tid = str(state.get("track_id") or "")
+    if not state.get("is_playing"):
+        c["playing"] = False
+        return
+    p = float(state.get("progress_ms") or 0)
+    if (not c["playing"]) or c["track_id"] != tid:
+        c.update(track_id=tid, progress=p, at=t_arrival, playing=True)
+        del _JITTER[:]
+        return
+    predicted = c["progress"] + (t_arrival - c["at"]) * 1000.0
+    err = p - predicted
+    _JITTER.append(int(err))
+    del _JITTER[:-30]
+    if abs(err) > SPOTIFY_SEEK_JUMP_MS:      # seek / retomada: reancora
+        c.update(progress=p, at=t_arrival)
+    else:                                    # jitter: empurra devagar
+        corr = max(-SPOTIFY_SLEW_MAX_MS, min(SPOTIFY_SLEW_MAX_MS, err * SPOTIFY_SLEW))
+        c["progress"] = predicted + corr
+        c["at"] = t_arrival
+
+
+def _clock_progress(track_id: str, now: float) -> int | None:
+    c = _CLOCK
+    if not c["playing"] or c["track_id"] != track_id:
+        return None
+    return int(c["progress"] + (now - c["at"]) * 1000.0)
 
 
 def _spotify_save_refresh(token: str) -> None:
@@ -2720,14 +2839,19 @@ def spotify_now_playing() -> dict[str, Any] | None:
         # tempo da chamada ao Spotify e o cache extrapolava de um
         # ponto errado, oscilando a sincronia).
         _SPOTIFY["state_at"] = time.time()
+        _clock_update(state, float(_SPOTIFY["state_at"]))
         _SPOTIFY["connected"] = True
         _SPOTIFY["last_error"] = None
     if state.get("is_playing"):
         # Extrapola entre consultas: a placa recebe o progresso de
         # agora, nao o da ultima consulta (letra no tempo).
-        elapsed_ms = max(0, int(
-            (time.time() - float(_SPOTIFY["state_at"])) * 1000))
-        state["progress_ms"] = int(state.get("progress_ms") or 0) + elapsed_ms
+        smooth = _clock_progress(str(state.get("track_id") or ""), time.time())
+        if smooth is not None:
+            state["progress_ms"] = smooth
+        else:
+            elapsed_ms = max(0, int(
+                (time.time() - float(_SPOTIFY["state_at"])) * 1000))
+            state["progress_ms"] = int(state.get("progress_ms") or 0) + elapsed_ms
     _SPOTIFY["now"] = (f"{state.get('title')} — {state.get('artist')}"
                        if state.get("is_playing") else None)
     return state
@@ -2978,6 +3102,27 @@ def _spotify_artist_genres(artist_id: str) -> list[str]:
     return genres
 
 
+SYNC_PAGE = """<!doctype html><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Sincronia da letra</title>
+<style>body{font:20px system-ui;margin:20px;text-align:center}
+button{font-size:22px;margin:6px;padding:16px 20px;border-radius:12px;border:1px solid #888}
+#o{font-size:34px;margin:14px}</style>
+<h3>Sincronia da letra (so desta musica)</h3>
+<div id=t>...</div><div id=o>0 ms</div>
+<button onclick="n('ms=-1000')">-1s</button><button onclick="n('ms=-300')">-0,3s</button>
+<button onclick="n('ms=300')">+0,3s</button><button onclick="n('ms=1000')">+1s</button><br>
+<small>+ = letra aparece MAIS CEDO (use se estiver atrasada)<br>
+- = letra aparece MAIS TARDE (use se estiver adiantada)</small><br><br>
+<button onclick="n('reset=1')">zerar</button>
+<script>
+async function n(q){const r=await(await fetch('/spotify/nudge?'+q)).json();
+document.getElementById('t').textContent=r.ok?(r.track||''):r.error;
+document.getElementById('o').textContent=r.ok?((r.offset_ms>0?'+':'')+r.offset_ms+' ms'):'';}
+n('ms=0')
+</script>"""
+
+
 def spotify_frame_command() -> dict[str, Any] | None:
     """Quadro de letra do Spotify para a placa, ou None se pausado."""
     state = spotify_now_playing()
@@ -3013,6 +3158,7 @@ def spotify_frame_command() -> dict[str, Any] | None:
     # senao o primeiro quadro da musica nova ja nasce atrasado.
     progress = (int(state.get("progress_ms") or 0)
                 + SPOTIFY_LYRICS_LEAD_MS
+                + track_offset_ms(track_id)
                 + max(0, int((time.time() - state_at) * 1000)))
     idx = -1
     for i, (ms, _text) in enumerate(lines):
@@ -3067,6 +3213,9 @@ def spotify_status() -> dict[str, Any]:
                 SPOTIFY_CLIENT_ID
                 and SPOTIFY_CLIENT_ID == SPOTIFY_CLIENT_SECRET),
             "lyrics_lead_ms": SPOTIFY_LYRICS_LEAD_MS,
+            "track_offset_ms": track_offset_ms(str(_SPOTIFY.get("lyrics_track_id") or "")),
+            "tracks_with_offset": len(_TRACK_OFFSETS),
+            "progress_jitter_ms": list(_JITTER[-12:]),
             "story_theme": _SPOTIFY.get("story_theme"),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
@@ -3083,6 +3232,9 @@ class HealthHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/spotify/callback":
             self._spotify_callback(parsed)
+            return
+        if parsed.path in ("/spotify/sync", "/spotify/nudge"):
+            self._spotify_sync(parsed)
             return
         if parsed.path.startswith("/lyrics/"):
             self._lyrics(parsed.path[len("/lyrics/"):].strip("/"))
@@ -3167,6 +3319,28 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _spotify_sync(self, parsed) -> None:
+        """/spotify/nudge?ms=300 (JSON) e /spotify/sync (pagina com botoes)."""
+        q = urllib.parse.parse_qs(parsed.query)
+        def _int(key):
+            try:
+                return int(str(q[key][0]).replace(" ", "+"))
+            except (KeyError, ValueError, IndexError):
+                return None
+        if parsed.path == "/spotify/nudge":
+            res = spotify_nudge(delta_ms=_int("ms"), set_ms=_int("set"),
+                                reset=("reset" in q))
+            body = json.dumps(res, ensure_ascii=False).encode()
+            ctype = "application/json; charset=utf-8"
+        else:
+            body = SYNC_PAGE.encode()
+            ctype = "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
