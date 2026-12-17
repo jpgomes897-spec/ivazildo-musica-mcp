@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3079,6 +3079,121 @@ def story_scene_for(current: str, nxt: str, theme: str) -> str:
     return best
 
 
+# v0.9.7 (Joao 17/12: "nao repetir a mesma animacao; diferente quando for
+# outra musica", referencia love_me_not_oled_Animation.ino = tipografia
+# cinetica baked para UMA musica): "DIRETOR" por musica. O servidor
+# escolhe, por faixa, um ESTILO (fonte, inclinacao, efeitos-assinatura,
+# motivos) com semente estavel (mesma musica = mesma animacao; musica
+# diferente = outra) e, por verso, o EFEITO/MOTIVO. O quadro leva
+# "kin"/"next_kin"; firmware antigo ignora (campos extras). Efeitos:
+# stack, zoom, tilt_slide, stretch, scatter, glitch, flash, motif_side.
+import hashlib as _kin_hashlib, random as _kin_random, unicodedata as _kin_ud
+
+KIN_EFFECTS = ["stack", "zoom", "tilt_slide", "stretch", "scatter", "glitch", "flash", "motif_side"]
+KIN_FONTS = ["slant", "upright", "wide"]
+KIN_MOTIFS = ["heart", "heart_break", "moon", "clock", "sun", "star", "rain", "note", "couple"]
+
+# palavra-chave (inicio da palavra, sem acento) -> motivo desenhado
+KIN_MOTIF_WORDS = {
+    "heart_break": ["quebr", "adeus", "leave", "goodbye", "partir", "deix", "break", "broke", "sorry", "perd"],
+    "heart": ["amor", "love", "coracao", "heart", "beij", "kiss", "paix", "querid", "holding", "abrac"],
+    "moon": ["noite", "night", "lua", "moon", "sonh", "dream", "sleep", "dorm", "escur", "dark"],
+    "clock": ["tempo", "time", "hora", "hour", "espera", "wait", "relog", "clock", "minut", "agora", "now"],
+    "sun": ["sol", "sun", "dia", "day", "manha", "morning", "luz", "light", "verao", "summer"],
+    "star": ["estrela", "star", "ceu", "sky", "brilh", "shine", "magia", "magic"],
+    "rain": ["chuva", "rain", "choro", "cry", "lagrim", "tear", "trist", "sad", "dor", "pain"],
+    "note": ["cant", "sing", "song", "musica", "music", "danc", "dance", "voz", "voice", "melod"],
+    "couple": ["nos", "we", "junto", "together", "contigo", "with", "casal", "us", "voce e eu"],
+}
+
+
+def _kin_norm(s):
+    s = _kin_ud.normalize("NFD", s.lower())
+    return "".join(c for c in s if _kin_ud.category(c) != "Mn")
+
+
+def _kin_rng(*parts):
+    h = _kin_hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+    return _kin_random.Random(int(h[:16], 16))
+
+
+def kin_motif_for(text):
+    words = re.findall(r"[a-z0-9']+", _kin_norm(text))
+    best, score = None, 0
+    for m, stems in KIN_MOTIF_WORDS.items():
+        s = sum(1 for w in words for st in stems if (w == st if len(st) <= 3 else w.startswith(st)))
+        if s > score:
+            best, score = m, s
+    return best
+
+
+def kin_style_pack(track_id, title="", artist="", theme="", lines=()):
+    r = _kin_rng("pack", track_id or f"{title}|{artist}")
+    sig = r.sample(KIN_EFFECTS, 4)                       # 4 efeitos "assinatura" da musica
+    return {
+        "seed": _kin_hashlib.sha256((track_id or title).encode()).hexdigest()[:8],
+        "font": r.choice(KIN_FONTS),
+        "tilt": r.choice([-14, -10, -7, 7, 10, 14]),
+        "weights": {e: (3.0 if e in sig else 1.0) for e in KIN_EFFECTS},
+        "signature": sig,
+        "motifs": r.sample(KIN_MOTIFS, 4),
+        "glitch_q": round(r.uniform(0.05, 0.3), 2),
+        "tempo": round(r.uniform(0.9, 1.15), 2),
+        "entry": r.choice(["pop", "slide", "drop"]),
+        "align": r.choice(["left", "center"]),
+        "theme": theme,
+    }
+
+
+def kin_direct(lines, pack):
+    """lines = [(ms, texto)] -> lista de decisoes (uma por verso)."""
+    plan, hist = [], []
+    for i, (t0, text) in enumerate(lines):
+        t1 = lines[i + 1][0] if i + 1 < len(lines) else t0 + 3000
+        dur = max(300, t1 - t0)
+        words = re.findall(r"[^\s]+", text)
+        n = len(words)
+        r = _kin_rng(pack["seed"], i)
+        w = dict(pack["weights"])
+        # regras de adequacao (do video de referencia)
+        if n <= 2:
+            w["zoom"] *= 3; w["flash"] *= 2.5; w["stack"] *= .3; w["tilt_slide"] *= .2
+        elif n <= 5:
+            w["stack"] *= 2; w["tilt_slide"] *= 1.5; w["scatter"] *= 1.3
+        else:
+            w["tilt_slide"] *= 3; w["stack"] *= .6; w["zoom"] *= .1; w["flash"] *= .2
+        if "?" in text:
+            w["glitch"] *= 4; w["stretch"] *= 2
+        if "!" in text:
+            w["flash"] *= 3
+        if dur < 1200:
+            w["zoom"] *= 2; w["flash"] *= 2; w["scatter"] *= .3
+        motif = kin_motif_for(text)
+        recent_motif = any(h.get("motif") for h in hist[-2:])
+        if motif and not recent_motif and r.random() < .85:
+            w["motif_side"] *= 6
+        else:
+            w["motif_side"] *= .05
+            motif = None
+        for h in hist[-1:]:                         # nunca o mesmo efeito 2x seguidas
+            w[h["effect"]] *= .05
+        for e in {h["effect"] for h in hist[-4:] if sum(1 for x in hist[-4:] if x["effect"] == h["effect"]) >= 2}:
+            w[e] *= .3                              # nem mais de 2 nos ultimos 4
+        if r.random() > pack["glitch_q"] * 2 and "glitch" in w and "?" not in text:
+            w["glitch"] *= .2
+        effects = list(w)
+        eff = r.choices(effects, [w[e] for e in effects])[0]
+        if eff == "motif_side" and not motif:
+            motif = r.choice(pack["motifs"])
+        d = {"i": i, "t": t0, "dur": dur, "effect": eff, "motif": motif if eff == "motif_side" else None,
+             "tilt": pack["tilt"] + r.choice([-3, 0, 3]), "font": pack["font"],
+             "align": pack["align"] if eff in ("stack", "motif_side") else "center",
+             "entry": pack["entry"], "tempo": pack["tempo"],
+             "big": [k for k, wd in enumerate(words) if len(re.sub(r"\W", "", wd)) <= 3 and k][:2]}
+        plan.append(d); hist.append(d)
+    return plan
+
+
 def _spotify_artist_genres(artist_id: str) -> list[str]:
     """Generos do artista (cache; falha = lista vazia, sem travar)."""
     if not artist_id:
@@ -3123,6 +3238,21 @@ n('ms=0')
 </script>"""
 
 
+def _kin_item(i: int, short: bool = False) -> dict[str, Any] | None:
+    """Decisao de animacao do verso i (None se nao houver)."""
+    plan = _SPOTIFY.get("kin_plan") or []
+    pack = _SPOTIFY.get("kin_pack") or {}
+    if i < 0 or i >= len(plan):
+        return None
+    d = plan[i]
+    out = {"effect": d["effect"], "motif": d["motif"]}
+    if not short:
+        out.update({"tilt": d["tilt"], "font": d["font"], "align": d["align"],
+                    "entry": d["entry"], "tempo": d["tempo"], "big": d["big"],
+                    "dur_ms": d["dur"], "seed": pack.get("seed")})
+    return out
+
+
 def spotify_frame_command() -> dict[str, Any] | None:
     """Quadro de letra do Spotify para a placa, ou None se pausado."""
     state = spotify_now_playing()
@@ -3140,6 +3270,14 @@ def spotify_frame_command() -> dict[str, Any] | None:
             str(state["title"]), str(state.get("artist") or ""),
             _spotify_artist_genres(str(state.get("artist_id") or "")),
             lines)
+        try:
+            _SPOTIFY["kin_pack"] = kin_style_pack(
+                track_id, str(state["title"]), str(state.get("artist") or ""),
+                str(_SPOTIFY.get("story_theme") or ""), lines)
+            _SPOTIFY["kin_plan"] = kin_direct(lines, _SPOTIFY["kin_pack"])
+        except Exception as exc:  # noqa: BLE001 - animacao nunca derruba o quadro
+            log.warning("kin falhou: %s", exc)
+            _SPOTIFY["kin_pack"], _SPOTIFY["kin_plan"] = None, []
         LAST_LYRICS.update({"track": f"{state['title']} — {state.get('artist')}",
                             "lines": len(lines), "at": fmt_dt()})
         log.info("SPOTIFY tocando: %s — %s (letra %s linhas)",
@@ -3191,7 +3329,8 @@ def spotify_frame_command() -> dict[str, Any] | None:
             "progress_ms": progress,
             "duration_ms": int(state.get("duration_ms") or 0),
             "lyrics_count": len(lines),
-            "next_in_ms": next_in_ms}
+            "next_in_ms": next_in_ms,
+            "kin": _kin_item(idx), "next_kin": _kin_item(idx + 1, short=True)}
 
 
 def spotify_status() -> dict[str, Any]:
@@ -3217,6 +3356,7 @@ def spotify_status() -> dict[str, Any]:
             "tracks_with_offset": len(_TRACK_OFFSETS),
             "progress_jitter_ms": list(_JITTER[-12:]),
             "story_theme": _SPOTIFY.get("story_theme"),
+            "kin_signature": (_SPOTIFY.get("kin_pack") or {}).get("signature"),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
 
