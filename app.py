@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.17"
+VERSION = "0.9.18"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3415,11 +3415,16 @@ def spotify_frame_command() -> dict[str, Any] | None:
     # 0.9.17: fila local anti-pulo. O quadro antigo levava so
     # current/next; se um verso era curto ou o poll atrasava, o
     # quadro seguinte ja trazia o verso DEPOIS dele e o do meio
-    # nunca aparecia (video 17/12). Agora vao o atual e os 7
-    # seguintes com tempo absoluto; o firmware v64 enfileira e
-    # mostra TODOS em sequencia, com tempo minimo por verso.
+    # nunca aparecia (video 17/12).
+    # 0.9.18: a fila leva tambem os 6 anteriores ao atual. Se a
+    # placa ficou atrasada (poll HTTP bloqueado) ou perdeu
+    # quadros, os versos do meio voltam no quadro seguinte e o
+    # firmware v65 mostra todos alcancando a posicao real, sem
+    # tempo minimo fixo acumulando atraso. Lead inalterado
+    # (3050): o atraso era da fila, nao do lead.
     queue = []
-    for qi in range(max(0, idx), min(len(lines), max(0, idx) + 8)):
+    q_lo = max(0, idx - 6)
+    for qi in range(q_lo, min(len(lines), max(0, idx) + 8)):
         q_start = int(lines[qi][0])
         q_end = (int(lines[qi + 1][0]) if qi + 1 < len(lines)
                  else int(state.get("duration_ms") or 0))
