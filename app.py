@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.22"
+VERSION = "0.9.23"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -284,15 +284,19 @@ _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 # tela dura >= o minimo, e o firmware nunca acumula atraso. O texto de
 # um verso juntado pode aparecer ate LYRIC_MIN_LINE_MS antes do cantado.
 try:
-    LYRIC_MIN_LINE_MS = max(0, min(3000, int(os.getenv("LYRIC_MIN_LINE_MS", "700"))))
+    LYRIC_MIN_LINE_MS = max(0, min(3000, int(os.getenv("LYRIC_MIN_LINE_MS", "900"))))
 except ValueError:
-    LYRIC_MIN_LINE_MS = 700
+    LYRIC_MIN_LINE_MS = 900
 # 0.9.20 (Joao: "vai poluir a tela de palavras"): a juncao so acontece se o
-# texto junto couber numa tela limpa (padrao 56 letras, ~2 linhas grandes).
+# texto junto couber numa tela limpa (padrao 60 letras, ~2 linhas grandes).
+# 0.9.23 (Joao: "as vezes passa muito rapido, quase nao da para ler;
+# nao deixe tao devagar ou tao rapido"): juncao de versos curtos
+# 700 -> 900ms e teto 56 -> 60 letras; lead continua 550. A v67
+# segura cada verso ~700-900ms de leitura sem acumular atraso.
 try:
-    LYRIC_MERGE_MAX_CHARS = max(20, min(90, int(os.getenv("LYRIC_MERGE_MAX_CHARS", "56"))))
+    LYRIC_MERGE_MAX_CHARS = max(20, min(90, int(os.getenv("LYRIC_MERGE_MAX_CHARS", "60"))))
 except ValueError:
-    LYRIC_MERGE_MAX_CHARS = 56
+    LYRIC_MERGE_MAX_CHARS = 60
 
 
 def normalize_lyric_lines(lines: list[list[Any]],
