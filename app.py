@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.20"
+VERSION = "0.9.21"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2695,11 +2695,13 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # antes, texto exato max 2 linhas; atrasados em sequencia
 # um/tela min 450ms ate a posicao real, nunca empilhar; salto
 # >6s direto ao atual sem fila; nunca acumula atraso.
+# 0.9.21 (Joao na v66/0.9.20: letra ainda a frente):
+# lead 2050 -> 1050 (-1000ms); regras da letra preservadas.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2050"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "1050"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 2050
+    SPOTIFY_LYRICS_LEAD_MS = 1050
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
