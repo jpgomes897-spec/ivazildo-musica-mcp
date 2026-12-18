@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.23"
+VERSION = "0.9.25"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -1710,6 +1710,13 @@ def play_result(track: Track, spoken: str, wanted_title: str = "",
         "story_theme": story_theme_for(track.title, track.artist,
                                        [track.genre] if track.genre else [],
                                        lyrics_lines),
+        "story_scene": story_theme_for(track.title, track.artist,
+                                       [track.genre] if track.genre else [],
+                                       lyrics_lines),
+        "next_story_scene": story_theme_for(
+            track.title, track.artist,
+            [track.genre] if track.genre else [], lyrics_lines),
+        "story_seed": story_seed_for(track.title, track.artist),
         "title": clean_text(track.label, 60),
         "format": track_format(track),
     })
@@ -1852,6 +1859,13 @@ def next_queue_command() -> dict[str, Any] | None:
             "story_theme": story_theme_for(
                 track.title, track.artist,
                 [track.genre] if track.genre else [], lyrics_lines),
+            "story_scene": story_theme_for(
+                track.title, track.artist,
+                [track.genre] if track.genre else [], lyrics_lines),
+            "next_story_scene": story_theme_for(
+                track.title, track.artist,
+                [track.genre] if track.genre else [], lyrics_lines),
+            "story_seed": story_seed_for(track.title, track.artist),
             "title": clean_text(track.label, 60),
             "format": track_format(track)}
 
@@ -2703,12 +2717,14 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # lead 2050 -> 1050 (-1000ms); regras da letra preservadas.
 # 0.9.22 (Joao na v66/0.9.21: letra um pouquinho rapida demais,
 # nao casa com o cantor): lead 1050 -> 550 (-500ms); regras da
+# 0.9.25 (Joao 18/12, video v71 letra um pouco a frente):
+# lead 550 -> 250 (-300ms); resto preservado.
 # letra preservadas.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "550"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "250"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 550
+    SPOTIFY_LYRICS_LEAD_MS = 250
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
@@ -3213,13 +3229,27 @@ def story_theme_for(title: str, artist: str, genres: list[str],
 
 
 def story_scene_for(current: str, nxt: str, theme: str) -> str:
-    """Cena do verso: palavra forte do verso muda o capitulo."""
-    best, best_score = theme, 1
+    """Cena do verso (0.9.24, historia do Joao): a cena so muda
+    com palavra FORTE do verso atual (2+ pistas, ou 1 pista +
+    confirmacao no proximo); pista fraca mantem o tema da
+    musica, pra cena nao piscar verso a verso. Valores sempre
+    em STORY_THEMES: amor saudade festa estrada mar cidade
+    manha chuva sonho palco."""
+    if theme not in STORY_THEMES:
+        theme = "palco"
+    best, best_score = theme, 3
     for cand, words in _STORY_WORDS.items():
         score = 2 * _story_hits(current, words) + _story_hits(nxt, words)
         if score > best_score:
             best, best_score = cand, score
     return best
+
+
+def story_seed_for(title: str, artist: str) -> int:
+    """Semente estavel da musica (variacoes por tema no firmware
+    sem repetir a mesma cara em musicas diferentes)."""
+    seed = norm(f"{title} {artist}")
+    return sum((i + 1) * b for i, b in enumerate(seed.encode())) % 100000
 
 
 # v0.9.7 (Joao 17/12: "nao repetir a mesma animacao; diferente quando for
@@ -3482,10 +3512,16 @@ def spotify_frame_command() -> dict[str, Any] | None:
             "previous": str(lines[qi - 1][1]) if qi > 0 else "",
             "next": str(lines[qi + 1][1]) if qi + 1 < len(lines) else "",
             "translation": q_translation,
+            "story_theme": theme,
             "story_scene": story_scene_for(
                 str(lines[qi][1]),
                 str(lines[qi + 1][1]) if qi + 1 < len(lines) else "",
                 theme),
+            "next_story_scene": story_scene_for(
+                str(lines[qi + 1][1]) if qi + 1 < len(lines) else "",
+                "", theme),
+            "story_seed": story_seed_for(
+                str(state["title"]), str(state.get("artist") or "")),
             "kin": _kin_item(qi)})
     return {"action": "spotify", "id": track_id,
             "server_version": VERSION,
@@ -3493,6 +3529,8 @@ def spotify_frame_command() -> dict[str, Any] | None:
             "story_theme": theme,
             "story_scene": story_scene_for(str(current), str(nxt), theme),
             "next_story_scene": story_scene_for(str(nxt), "", theme),
+            "story_seed": story_seed_for(
+                str(state["title"]), str(state.get("artist") or "")),
             "title": f"{state['title']} — {state.get('artist')}",
             "artist": str(state.get("artist") or ""),
             "song": str(state["title"]),
