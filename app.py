@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.18"
+VERSION = "0.9.20"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -277,6 +277,24 @@ _LYRICS_CACHE: dict[str, list[list[Any]]] = {}
 _LRC_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)")
 
 
+# 0.9.19 (Joao 17/12: "nenhum verso pode ser pulado, mas tambem nao pode
+# passar antes do cantor"): verso que duraria menos de LYRIC_MIN_LINE_MS
+# (ate o seguinte comecar) e JUNTADO ao seguinte no mesmo quadro, em vez
+# de o firmware correr a fila ou pular. Assim todo texto aparece, cada
+# tela dura >= o minimo, e o firmware nunca acumula atraso. O texto de
+# um verso juntado pode aparecer ate LYRIC_MIN_LINE_MS antes do cantado.
+try:
+    LYRIC_MIN_LINE_MS = max(0, min(3000, int(os.getenv("LYRIC_MIN_LINE_MS", "700"))))
+except ValueError:
+    LYRIC_MIN_LINE_MS = 700
+# 0.9.20 (Joao: "vai poluir a tela de palavras"): a juncao so acontece se o
+# texto junto couber numa tela limpa (padrao 56 letras, ~2 linhas grandes).
+try:
+    LYRIC_MERGE_MAX_CHARS = max(20, min(90, int(os.getenv("LYRIC_MERGE_MAX_CHARS", "56"))))
+except ValueError:
+    LYRIC_MERGE_MAX_CHARS = 56
+
+
 def normalize_lyric_lines(lines: list[list[Any]],
                           limit: int = 240) -> list[list[Any]]:
     """Valida a linha do tempo sem descartar verso cantado.
@@ -316,6 +334,15 @@ def normalize_lyric_lines(lines: list[list[Any]],
         out.append([ms, text])
         if len(out) >= limit:
             break
+    if LYRIC_MIN_LINE_MS > 0:
+        merged: list[list[Any]] = []
+        for ms, text in out:
+            if (merged and ms - int(merged[-1][0]) < LYRIC_MIN_LINE_MS
+                    and len(str(merged[-1][1])) + 1 + len(text) <= LYRIC_MERGE_MAX_CHARS):
+                merged[-1][1] = f"{merged[-1][1]} {text}"
+                continue
+            merged.append([ms, text])
+        out = merged
     return out
 
 
@@ -2657,11 +2684,22 @@ SPOTIFY_TOKEN_FILE = Path(os.getenv(
 # 0.9.17: lead volta a 3050 e a correcao e fila de versos
 # (servico manda os proximos; firmware v64 mostra todos em
 # sequencia com tempo minimo, sem salto).
+# 0.9.18: fila com anteriores p/ recuperar versos do meio.
+# 0.9.19 (Joao na v65: letra rapida demais, passa antes do
+# cantor): lead 3050 -> 2050.
+# 0.9.20: base enviada pelo Joao (app__2__0_frjq.py) -- juncao
+# de versos curtos no normalize (700ms, max 56 letras ~2
+# linhas grandes) adotada como esta; lead do arquivo dele era
+# 3050, mas mantido 2050 pelo veredito "rapida demais" acima.
+# Firmware v66: um verso por vez grande, so no start_ms, nunca
+# antes, texto exato max 2 linhas; atrasados em sequencia
+# um/tela min 450ms ate a posicao real, nunca empilhar; salto
+# >6s direto ao atual sem fila; nunca acumula atraso.
 try:
     SPOTIFY_LYRICS_LEAD_MS = max(0, min(6000, int(
-        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "3050"))))
+        os.getenv("SPOTIFY_LYRICS_LEAD_MS", "2050"))))
 except ValueError:
-    SPOTIFY_LYRICS_LEAD_MS = 3050
+    SPOTIFY_LYRICS_LEAD_MS = 2050
 # v0.8.7 (Joao 16/12 16:26: "ta cortando alguns pedacos das
 # musicas"): +3400ms mostrava o verso bem antes de ser cantado e
 # linhas curtas sumiam entre polls (pulo/corte). Com a troca local
@@ -3424,7 +3462,7 @@ def spotify_frame_command() -> dict[str, Any] | None:
     # (3050): o atraso era da fila, nao do lead.
     queue = []
     q_lo = max(0, idx - 6)
-    for qi in range(q_lo, min(len(lines), max(0, idx) + 8)):
+    for qi in range(q_lo, min(len(lines), max(0, idx) + 9)):  # 6 anteriores + atual + 8 seguintes
         q_start = int(lines[qi][0])
         q_end = (int(lines[qi + 1][0]) if qi + 1 < len(lines)
                  else int(state.get("duration_ms") or 0))
@@ -3441,6 +3479,7 @@ def spotify_frame_command() -> dict[str, Any] | None:
                 theme),
             "kin": _kin_item(qi)})
     return {"action": "spotify", "id": track_id,
+            "server_version": VERSION,
             "line_index": idx, "queue": queue,
             "story_theme": theme,
             "story_scene": story_scene_for(str(current), str(nxt), theme),
@@ -3530,6 +3569,12 @@ class HealthHandler(BaseHTTPRequestHandler):
         fila continua. ?stopped=1 (BOOT/wake-word): limpa a fila.
         """
         params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if params.get("err_ms"):
+            # v66 E: err_ms (posicao-start) da ultima troca.
+            try:
+                LAST_COMMAND["last_err_ms"] = int(params["err_ms"][0])
+            except (ValueError, IndexError):
+                pass
         if params.get("stopped"):
             clear_queue()
             log.info("fila continua limpa (parada manual na placa)")
