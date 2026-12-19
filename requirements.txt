@@ -1,2 +1,4 @@
 websockets>=12,<16
 imageio-ffmpeg>=0.5
+pillow
+numpy
