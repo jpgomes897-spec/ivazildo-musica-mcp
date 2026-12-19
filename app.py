@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.35"
+VERSION = "0.9.36"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2740,7 +2740,7 @@ SPOTIFY_LYRICS_LEAD_MS = -200
 # Cache curto: com poll de 1,5s, cache de 2s fazia metade dos quadros
 # sair de estado velho extrapolado; 0,9s garante consulta fresca a
 # cada poll da placa (40/min, tranquilo no limite da Web API).
-SPOTIFY_STATE_CACHE_S = 0.9
+SPOTIFY_STATE_CACHE_S = 2.5
 _SPOTIFY_LOCK = threading.Lock()
 _SPOTIFY: dict[str, Any] = {
     "access_token": "", "access_expires": 0.0,
@@ -3500,12 +3500,26 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
                 entry["bins"][i] = data
     return data
 
+_ANIM_AHEAD_STATE = {"key": None, "busy": False}
 def _anim_ahead(track_id: str, idx: int) -> None:
+    # 0.9.36: um worker so, so quando o verso muda, so o proximo
+    # verso. Antes cada poll (300ms/5s) disparava thread nova
+    # renderizando 4 versos 320x240; o GIL travava o /device/next
+    # por 10-20s, a placa estourava o timeout de 1,5s e ficava
+    # no relogio mesmo com o servidor "enviando" frames.
     if _KIN is None or idx < 0:
         return
+    with _ANIM_LOCK:
+        if _ANIM_AHEAD_STATE["busy"] or _ANIM_AHEAD_STATE["key"] == (track_id, idx):
+            return
+        _ANIM_AHEAD_STATE["key"] = (track_id, idx)
+        _ANIM_AHEAD_STATE["busy"] = True
     def work():
-        for j in range(max(0, idx), idx + 4):
-            _anim_render(track_id, j)
+        try:
+            _anim_render(track_id, idx + 1)
+        finally:
+            with _ANIM_LOCK:
+                _ANIM_AHEAD_STATE["busy"] = False
     threading.Thread(target=work, daemon=True, name="kin-render").start()
 
 def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
