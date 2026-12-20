@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.89"
+VERSION = "0.9.90"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3487,7 +3487,7 @@ try:
     _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
     _spec = _ilu.spec_from_file_location("kin_render", _kin_src)
     _KIN = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_KIN)
-    log.info("kin_render_v2 0.9.89 carregado (kin_error no status, traceback nos excepts) ( (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
+    log.info("kin_render_v2 0.9.90 carregado (anim 404 rapido sem render inline, kin_error no status) ( (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
 except Exception as _exc:  # noqa: BLE001
     import traceback as _tb
     _KIN_ERROR = "load: " + "".join(_tb.format_exception(_exc))[-1500:]
@@ -4057,16 +4057,13 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_response(404); self.send_header("Content-Length","0"); self.send_header("Connection","keep-alive"); self.end_headers(); return
         data = _anim_cached(track_id, i)
         if not data:
-            # 0.9.77: espera o worker (ate 900ms) e, se ninguem
-            # estiver renderizando, renderiza aqui mesmo -- 404
-            # fazia a placa segurar a letra passada congelada.
+            # 0.9.90: NUNCA renderiza inline nem segura a conexao.
+            # Render KIN3 no Render free pode passar do timeout da
+            # placa (2,5s): ela fechava, tentava de novo e a fila de
+            # download travava no 1o job (so a paleta mudava).
+            # 404 rapido + worker urgente; placa repete em 500ms e
+            # pega o .bin pronto do cache.
             _anim_ahead(track_id, urgent=i)
-            deadline = time.time() + 0.9
-            while not data and time.time() < deadline:
-                time.sleep(0.05)
-                data = _anim_cached(track_id, i)
-            if not data:
-                data = _anim_render(track_id, i)
         if not data:
             self.send_response(404)
             self.send_header("Content-Length", "0")
