@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.90"
+VERSION = "0.9.91"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3475,6 +3475,24 @@ _KIN_SRC_B64 = 'eNrsvf1220a2J/q/ngKjrL4LjCiKAD9E0c2sZTtOx+s4ccZ2Oj1HR8OBSFCEDRIM
 # Sync/lead intocados: lead -800, teto de idade 800ms (0.9.40).
 _KIN = None
 _KIN_ERROR = None  # 0.9.89: ultimo erro kin (traceback) p/ diagnostico
+# 0.9.91 diagnostica: pedidos /anim da placa e renders, na raiz.
+# Se a placa so muda de cor: requests=0 -> ela nem pediu o .bin;
+# 404 repetido -> render atrasado; 200 e sem letra -> desenho.
+_ANIM_STATS = {"requests": 0, "ok_200": 0, "not_found_404": 0,
+               "last_status": None, "last_index": None, "last_at": None,
+               "last_bytes": None, "renders": 0, "render_errors": 0,
+               "render_last_ms": None, "render_last_index": None,
+               "render_last_at": None}
+
+
+def _anim_stats_note(status: int, index, nbytes=None) -> None:
+    with _ANIM_LOCK:
+        _ANIM_STATS["requests"] += 1
+        _ANIM_STATS["ok_200" if status == 200 else "not_found_404"] += 1
+        _ANIM_STATS["last_status"] = status
+        _ANIM_STATS["last_index"] = index
+        _ANIM_STATS["last_at"] = fmt_dt()
+        _ANIM_STATS["last_bytes"] = nbytes
 try:
     import importlib.util as _ilu
     _kin_dir = Path(tempfile.gettempdir()) / "ivazildo_kin"
@@ -3487,7 +3505,7 @@ try:
     _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
     _spec = _ilu.spec_from_file_location("kin_render", _kin_src)
     _KIN = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_KIN)
-    log.info("kin_render_v2 0.9.90 carregado (anim 404 rapido sem render inline, kin_error no status) ( (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
+    log.info("kin_render_v2 0.9.91 carregado (anim 404 rapido sem render inline, kin_error no status) ( (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
 except Exception as _exc:  # noqa: BLE001
     import traceback as _tb
     _KIN_ERROR = "load: " + "".join(_tb.format_exception(_exc))[-1500:]
@@ -3534,6 +3552,7 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
         entry["rendering"].add(i)
         lines, pack, plan = entry["lines"], entry["pack"], entry["plan"]
         title, artist = entry.get("title", ""), entry.get("artist", "")
+    _render_t0 = time.time()
     try:
         tup = [(int(m), str(t)) for m, t in lines]
         frames = (_KIN.intro_frames(title, artist, pack, tup) if i == -1
@@ -3545,6 +3564,10 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
         _KIN_ERROR = f"render verso {i}: " + "".join(_tb.format_exception(exc))[-1500:]
         log.exception("kin render verso %s falhou", i); data = None
     with _ANIM_LOCK:
+        _ANIM_STATS["renders" if data else "render_errors"] += 1
+        _ANIM_STATS["render_last_ms"] = int((time.time() - _render_t0) * 1000)
+        _ANIM_STATS["render_last_index"] = i
+        _ANIM_STATS["render_last_at"] = fmt_dt()
         entry = _ANIM_CACHE.get(track_id)
         if entry:
             entry["rendering"].discard(i)
@@ -3944,6 +3967,7 @@ def spotify_status() -> dict[str, Any]:
             "anim_palette": next((e["pack"].get("palette")
                                   for e in _ANIM_CACHE.values()), None),
             "anim_cached": sum(len(e["bins"]) for e in _ANIM_CACHE.values()),
+            "anim_stats": dict(_ANIM_STATS),
             "anim_ahead": _anim_ahead_status(),
             "login_url": f"{PUBLIC_BASE_URL}/spotify/login"}
 
@@ -3980,6 +4004,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                            "last_command": LAST_COMMAND,
                            "last_play": LAST_PLAY,
                            "queue_next": [t.label for t in PLAY_QUEUE["tracks"][:3]],
+                           "anim_stats": dict(_ANIM_STATS),
                            "spotify": spotify_status(),
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
@@ -4054,6 +4079,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             track_id = urllib.parse.unquote(track_q)
             i = int(file_q.removesuffix(".bin"))
         except Exception:  # noqa: BLE001
+            _anim_stats_note(404, None)
             self.send_response(404); self.send_header("Content-Length","0"); self.send_header("Connection","keep-alive"); self.end_headers(); return
         data = _anim_cached(track_id, i)
         if not data:
@@ -4065,11 +4091,13 @@ class HealthHandler(BaseHTTPRequestHandler):
             # pega o .bin pronto do cache.
             _anim_ahead(track_id, urgent=i)
         if not data:
+            _anim_stats_note(404, i)
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "keep-alive")
             self.send_header("Retry-After", "1")
             self.end_headers(); return
+        _anim_stats_note(200, i, len(data))
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
