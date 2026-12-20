@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.88"
+VERSION = "0.9.89"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3474,6 +3474,7 @@ _KIN_SRC_B64 = 'eNrsvf1220a2J/q/ngKjrL4LjCiKAD9E0c2sZTtOx+s4ccZ2Oj1HR8OBSFCEDRIM
 # quadro volta ao comportamento antigo (sem anim, paleta padrao).
 # Sync/lead intocados: lead -800, teto de idade 800ms (0.9.40).
 _KIN = None
+_KIN_ERROR = None  # 0.9.89: ultimo erro kin (traceback) p/ diagnostico
 try:
     import importlib.util as _ilu
     _kin_dir = Path(tempfile.gettempdir()) / "ivazildo_kin"
@@ -3486,9 +3487,11 @@ try:
     _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
     _spec = _ilu.spec_from_file_location("kin_render", _kin_src)
     _KIN = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_KIN)
-    log.info("kin_render_v2 0.9.88 carregado (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
+    log.info("kin_render_v2 0.9.89 carregado (kin_error no status, traceback nos excepts) ( (4 estilos KIN3 paleta cheia 16 cores, serif chuva riscos inclinados + halo, condensed borda 4x LANCZOS, escolha automatica max 2 seguidos, lead -100)")
 except Exception as _exc:  # noqa: BLE001
-    log.warning("kin_render indisponivel (fallback sem anim): %s", _exc)
+    import traceback as _tb
+    _KIN_ERROR = "load: " + "".join(_tb.format_exception(_exc))[-1500:]
+    log.exception("kin_render indisponivel (fallback sem anim)")
     _KIN = None
 
 _ANIM_CACHE: dict[str, dict[str, Any]] = {}
@@ -3509,7 +3512,10 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '') -
             pack = _KIN.style_pack(track_id, title, artist)
             plan = _KIN.direct([(int(m), str(t)) for m, t in lines], pack)
         except Exception as exc:  # noqa: BLE001
-            log.warning("kin direct falhou: %s", exc); return
+            global _KIN_ERROR
+            import traceback as _tb
+            _KIN_ERROR = "direct: " + "".join(_tb.format_exception(exc))[-1500:]
+            log.exception("kin direct falhou"); return
         _ANIM_CACHE.clear()
         _ANIM_CACHE[track_id] = {"lines": lines, "pack": pack, "plan": plan,
                                  "bins": {}, "rendering": set(),
@@ -3534,7 +3540,10 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
                   else _KIN.verse_frames(tup, i, plan, pack))
         data = _KIN.encode_verse(frames, fps=_KIN.fps_for_index(tup, i, plan))
     except Exception as exc:  # noqa: BLE001
-        log.warning("kin render verso %s falhou: %s", i, exc); data = None
+        global _KIN_ERROR
+        import traceback as _tb
+        _KIN_ERROR = f"render verso {i}: " + "".join(_tb.format_exception(exc))[-1500:]
+        log.exception("kin render verso %s falhou", i); data = None
     with _ANIM_LOCK:
         entry = _ANIM_CACHE.get(track_id)
         if entry:
@@ -3712,7 +3721,11 @@ def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
             end = int(lines[i + 1][0]) if i + 1 < len(lines) else int(lines[i][0]) + 3000
             span = max(500, min(end - int(lines[i][0]), _KIN.MAX_ANIM_MS))
             frames = len(range(0, span, int(1000 / _KIN.FPS)))
-    except Exception:  # noqa: BLE001 - animacao nunca derruba o quadro
+    except Exception as exc:  # noqa: BLE001 - animacao nunca derruba o quadro
+        global _KIN_ERROR
+        import traceback as _tb
+        _KIN_ERROR = "anim_field: " + "".join(_tb.format_exception(exc))[-1500:]
+        log.exception("kin anim_field falhou")
         return None
     return {"url": f"/anim/{urllib.parse.quote(track_id, safe='')}/{i}.bin",
             "index": i, "start_ms": 0 if i == -1 else int(lines[i][0]),
@@ -3925,6 +3938,7 @@ def spotify_status() -> dict[str, Any]:
             "story_theme": _SPOTIFY.get("story_theme"),
             "kin_signature": (_SPOTIFY.get("kin_pack") or {}).get("signature"),
             "kin_render": _KIN is not None,
+            "kin_error": _KIN_ERROR,
             "anim_profile": next((e["pack"].get("profile")
                                   for e in _ANIM_CACHE.values()), None),
             "anim_palette": next((e["pack"].get("palette")
