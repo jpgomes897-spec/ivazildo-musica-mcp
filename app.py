@@ -56,7 +56,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.154"
+VERSION = "0.9.155"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5220,6 +5220,7 @@ _PERF: dict[str, Any] = {
     "sem_quadro": 0, "fallback_antigo": 0,
     "fallback_legado": 0, "pedidos_indice_invalido": 0,
     "boot_events": [], "last_board_boot_at": None,
+    "download_status": None, "download_events": [],
     "animacao_voltou": [], "poll_gaps": [],
     "aguardando_animacao_desde": None}
 _PERF_LOCK = threading.Lock()
@@ -5361,7 +5362,7 @@ try:
         # (fontes ja extraidas acima; rollback ESTILO_PALAVRA=0 +
         # reinicio volta a carregar e a folha congelada e a mesma).
         _KIN = None
-        log.info("0.9.154 estilo uma-palavra KIN5/SS1: kin_render antigo nao carregado (memoria/CPU)")
+        log.info("0.9.155 estilo uma-palavra KIN5/SS1: kin_render antigo nao carregado (memoria/CPU)")
     else:
         _kin_src = _kin_dir / "kin_render.py"
         _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
@@ -6218,10 +6219,10 @@ def _telemetry_add(events) -> int:
             ev["server_version"] = VERSION
             _TELEMETRY.append(ev)
             added += 1
-            # 0.9.154 contadores/reentrada (sem texto antigo):
+            # 0.9.155 contadores/reentrada (sem texto antigo):
             # sem_quadro = segurou ultimo quadro bom/tela limpa;
             # fallback so conta como texto_antigo se vier do
-            # firmware atual v133 (que nao tem essa rotina: grep
+            # firmware atual v134 (que nao tem essa rotina: grep
             # prova). Evento de firmware antigo/atrasado vai p/
             # fallback_legado, com firmware/boot no /log -- era
             # a origem provavel do texto_antigo=1 na v132.
@@ -6248,12 +6249,46 @@ def _telemetry_add(events) -> int:
                         "at": ev.get("server_at")})
                     del _PERF["boot_events"][:-30]
                     _PERF["last_board_boot_at"] = _now
+                elif str(ev.get("kind") or "").startswith(
+                        "download_"):
+                    # v134/0.9.155: estado da tarefa/fila de
+                    # download da placa. Sem isto, requests=0
+                    # nao dizia se a tarefa nasceu, se a fila
+                    # encheu ou se todo job foi recusado.
+                    _dl = {k: ev.get(k) for k in (
+                        "kind", "firmware", "boot", "track_id",
+                        "verse", "epoch", "task_started",
+                        "task_starting", "task_handle",
+                        "heartbeat_age_ms",
+                        "task_created_age_ms", "queue_size",
+                        "inflight_size",
+                        "inflight_oldest_age_ms", "cached_size",
+                        "enqueue_added", "enqueue_total",
+                        "rejected_total",
+                        "candidate_rejected_invalid",
+                        "candidate_rejected_duplicate",
+                        "skipped_cached", "skipped_inflight",
+                        "skipped_queued", "skipped_throttle",
+                        "queue_pruned", "inflight_expired",
+                        "stack_bytes", "dl_stack_free",
+                        "create_result", "create_failures",
+                        "retry_after_ms", "heap_internal_free",
+                        "heap_internal_largest",
+                        "last_download_error",
+                        "last_download_error_index",
+                        "last_download_error_age_ms",
+                        "recovery_failures", "recovery_disabled",
+                        "reason", "attempts", "current_index")}
+                    _dl["at"] = ev.get("server_at")
+                    _PERF["download_status"] = _dl
+                    _PERF["download_events"].append(_dl)
+                    del _PERF["download_events"][:-60]
                 elif ev.get("kind") == "sem_quadro":
                     _PERF["sem_quadro"] += 1
                     if _PERF["aguardando_animacao_desde"] is None:
                         _PERF["aguardando_animacao_desde"] = time.time()
                 elif ev.get("kind") == "fallback":
-                    if "v133" in str(ev.get("firmware") or ""):
+                    if "v134" in str(ev.get("firmware") or ""):
                         _PERF["fallback_antigo"] += 1
                     else:
                         _PERF["fallback_legado"] += 1
@@ -6294,14 +6329,15 @@ def _telemetry_text() -> str:
     """
     with _TELEMETRY_LOCK:
         events = list(_TELEMETRY)
-    # 0.9.154 resumo copiavel (media/p95/max) no topo do bloco.
+    # 0.9.155 resumo copiavel (media/p95/max) no topo do bloco.
     with _PERF_LOCK:
         _renders = list(_PERF["renders"])
         _perf = {k: _PERF[k] for k in (
             "cache_hits", "cache_misses", "first_render_ms",
             "first_render_uptime_s", "duplicate_sends",
             "sem_quadro", "fallback_antigo", "fallback_legado",
-            "pedidos_indice_invalido", "boot_events")}
+            "pedidos_indice_invalido", "boot_events",
+            "download_status", "download_events")}
         _trocas = list(_PERF["track_changes"])
         _voltou = list(_PERF["animacao_voltou"])
         _gaps = list(_PERF["poll_gaps"])
@@ -6317,7 +6353,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.154] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.155] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -6334,7 +6370,7 @@ def _telemetry_text() -> str:
         f"envios_duplicados={_perf['duplicate_sends']}",
         f"[resumo] sem_quadro={_perf['sem_quadro']} "
         f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v133: tem que ser 0) | "
+        f"(v134: tem que ser 0) | "
         f"fallback_legado={_perf['fallback_legado']} | "
         f"pedidos_indice_invalido="
         f"{_perf['pedidos_indice_invalido']} | "
@@ -6342,10 +6378,12 @@ def _telemetry_text() -> str:
         f"trocas={_trocas} | poll_parado={_gaps} | "
         f"animacao_voltou={_voltou}",
         f"[resumo] boots_placa={_perf['boot_events']}",
+        f"[download] ultimo={_perf.get('download_status')} | "
+        f"eventos={_perf.get('download_events')}",
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v133, toque uma musica "
+                "grave o firmware TESTE A v134, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -6403,6 +6441,28 @@ def _telemetry_text() -> str:
                 f"max={ev.get('flush_ms_max')} "
                 f"receber_ate_flush_ms={recv_flush} "
                 f"motivo={ev.get('reason') or '-'}")
+        elif str(kind or "").startswith("download_"):
+            out.append(
+                f"[{ev['server_at']}] {kind} "
+                f"faixa=[{ev.get('track_id')}] "
+                f"verso={ev.get('verse')} epoch={ev.get('epoch')} "
+                f"task_started={ev.get('task_started')} "
+                f"heartbeat_age_ms={ev.get('heartbeat_age_ms')} "
+                f"queue={ev.get('queue_size')} "
+                f"inflight={ev.get('inflight_size')} "
+                f"enqueue_total={ev.get('enqueue_total')} "
+                f"rejected_total={ev.get('rejected_total')} "
+                f"stack={ev.get('stack_bytes')} "
+                f"dl_stack_free={ev.get('dl_stack_free')} "
+                f"create_result={ev.get('create_result')} "
+                f"create_failures={ev.get('create_failures')} "
+                f"heap_livre={ev.get('heap_internal_free')} "
+                f"heap_maior_bloco="
+                f"{ev.get('heap_internal_largest')} "
+                f"ultimo_erro={ev.get('last_download_error') or ev.get('reason')} "
+                f"recovery_failures={ev.get('recovery_failures')} "
+                f"recovery_disabled={ev.get('recovery_disabled')} "
+                f"firmware={ev.get('firmware')} boot={ev.get('boot')}")
         elif kind in ("bin_missing", "bin_discarded", "fallback",
                       "sem_quadro", "animacao_voltou",
                       "poll_watchdog", "download_watchdog",
@@ -6586,7 +6646,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
         teste_theme = entry.get("teste_a_theme")
         _bin_key = None
         if teste_a and teste_theme:
-            _bin_key = ("kin5-ss1-0.9.154", entry.get("lyrics_key"), i,
+            _bin_key = ("kin5-ss1-0.9.155", entry.get("lyrics_key"), i,
                         teste_theme.get("theme"),
                         teste_theme.get("light"),
                         teste_theme.get("accent"),
@@ -6953,7 +7013,7 @@ def _anim_cached(track_id: str, i: int) -> bytes | None:
         # custa render; bin KIN4 pequeno nao trava a fila.
         theme = entry.get("teste_a_theme")
         if entry.get("teste_a") and theme:
-            key = ("kin5-ss1-0.9.154", entry.get("lyrics_key"), i,
+            key = ("kin5-ss1-0.9.155", entry.get("lyrics_key"), i,
                    theme.get("theme"), theme.get("light"),
                    theme.get("accent"),
                    entry.get("title", "") if i == -1 else "",
@@ -7369,7 +7429,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
     # tempo minimo fixo acumulando atraso. Lead inalterado
     # (3050): o atraso era da fila, nao do lead.
     queue = []
-    # 0.9.154: durante a intro (idx=-1) a fila ja leva os
+    # 0.9.155: durante a intro (idx=-1) a fila ja leva os
     # primeiros versos p/ pre-download; antes a fila saia vazia
     # e a placa so tinha a intro, sem baixar verso 0..+6.
     q_lo = real_idx if forced_intro else max(0, idx)
@@ -7493,6 +7553,7 @@ def spotify_status() -> dict[str, Any]:
             "anim_cached_indices": sorted(i for e in _ANIM_CACHE.values() for i in e["bins"]),
             "anim_rendering": sorted(i for e in _ANIM_CACHE.values() for i in e["rendering"]),
             "anim_stats": dict(_ANIM_STATS),
+            "download_status": _PERF.get("download_status"),
             "anim_ahead": _anim_ahead_status(),
             "diag_mode": _diag_active(),
             "board": dict(_BOARD),
