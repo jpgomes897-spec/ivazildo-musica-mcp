@@ -17,6 +17,7 @@ Rádio pública é apenas complemento.
 from __future__ import annotations
 
 import asyncio
+import copy
 import base64
 import concurrent.futures
 import hashlib
@@ -56,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.158"
+VERSION = "0.9.159"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5233,6 +5234,20 @@ _PERF: dict[str, Any] = {
     "sends": {}, "duplicate_sends": 0, "retry_sends": 0,
     "board_failures": {}, "bin_truncado": 0, "bin_missing": 0,
     "bin_discarded": 0, "bin_discarded_razoes": {},
+    # 0.9.159 Parte A: cancelado/truncado com detalhe, recovery
+    # contada, poll_status a cada poll, last_state/freeze pinados.
+    "bin_cancelled": 0, "bin_cancelled_razoes": {},
+    "bin_truncado_razoes": {}, "bin_missing_razoes": {},
+    "bin_detalhes": [], "recovery_events": [],
+    "recovery_stats": {"tentativas": 0, "consecutivas": 0,
+                       "gate_bloqueado": 0, "parou_apos_3": 0,
+                       "estavel_zerou": 0, "ultimo": None},
+    "poll_status_last": None, "poll_status_ring": [],
+    "poll_status_resumo": {"count": 0, "min_heap": None,
+                           "min_largest": None, "max_queue": None,
+                           "max_total": None, "max_gap_s": None,
+                           "last_gap_s": None},
+    "last_state": None, "freeze_episodes": [], "last_boot": None,
     "track_changes": [],
     "sem_quadro": 0, "fallback_antigo": 0,
     "fallback_legado": 0, "pedidos_indice_invalido": 0,
@@ -5405,6 +5420,188 @@ def _board_ages_s() -> dict[str, float | None]:
             "anim": age(_BOARD_LAST_ANIM_AT),
             "telemetry": age(_BOARD_LAST_TELEMETRY_AT),
             "heartbeat": age(_BOARD_LAST_HEARTBEAT_AT)}
+
+
+def _cap_str(v, n=128):
+    return str(v)[:n] if v is not None else None
+
+
+def _reason_note(d: dict, reason) -> None:
+    # Teto de 32 chaves: reason vindo da placa nao estoura memoria.
+    r = _cap_str(reason or "?", 64) or "?"
+    if r not in d and len(d) >= 32:
+        r = "_outros"
+    d[r] = d.get(r, 0) + 1
+
+
+def _last_state_update_locked(partial: dict, via: str) -> None:
+    cur = dict(_PERF.get("last_state") or {})
+    for k, v in partial.items():
+        if v is not None:
+            cur[k] = v
+    now = time.time()
+    cur["epoch"] = now
+    cur["at"] = fmt_dt()
+    cur["via"] = via
+    cur["server_boot_id"] = _PROCESS_BOOT_ID
+    tid = cur.get("track_id")
+    if tid and tid == _SPOTIFY.get("lyrics_track_id"):
+        cur["titulo"] = _SPOTIFY.get("now")
+    elif tid:
+        cur["titulo"] = cur.get("titulo")
+        cur["servidor_now"] = _SPOTIFY.get("now")
+        cur["servidor_track_id"] = _SPOTIFY.get("lyrics_track_id")
+    _PERF["last_state"] = cur
+
+
+def _poll_status_note_locked(data: dict, via: str) -> None:
+    now = time.time()
+    prev = _PERF.get("poll_status_last")
+    gap = round(now - prev["epoch"], 3) if prev and prev.get("epoch") else None
+    item = dict(data)
+    item.update({"epoch": now, "at": fmt_dt(), "via": via,
+                 "gap_s": gap, "server_boot_id": _PROCESS_BOOT_ID})
+    # Retomada apos >=8s fecha o episodio de freeze com desfecho.
+    if prev and gap is not None and gap >= 8:
+        same_boot = (prev.get("boot_count") is not None
+                     and item.get("boot_count") == prev.get("boot_count"))
+        ep = {"inicio_epoch": prev.get("epoch"), "inicio_at": prev.get("at"),
+              "fim_at": item["at"], "gap_s": gap,
+              "classificacao": ("recuperou_sem_reboot" if same_boot
+                                else "reboot_detectado"),
+              "last_state": copy.deepcopy(_PERF.get("last_state")),
+              "poll_status_antes": copy.deepcopy(prev)}
+        _PERF["freeze_episodes"].append(ep)
+        del _PERF["freeze_episodes"][:-10]
+    _PERF["poll_status_last"] = item
+    _PERF["poll_status_ring"].append(item)
+    del _PERF["poll_status_ring"][:-180]
+    r = _PERF["poll_status_resumo"]
+    r["count"] += 1
+    r["last_gap_s"] = gap
+    if gap is not None:
+        r["max_gap_s"] = gap if r["max_gap_s"] is None else max(r["max_gap_s"], gap)
+    for src_k, dst_k, fn in (("heap_internal_free", "min_heap", min),
+                             ("heap_internal_largest", "min_largest", min),
+                             ("queue_size", "max_queue", max),
+                             ("total_jobs", "max_total", max)):
+        v = item.get(src_k)
+        if isinstance(v, (int, float)):
+            r[dst_k] = v if r[dst_k] is None else fn(r[dst_k], v)
+    _last_state_update_locked({
+        "track_id": item.get("track_id"), "titulo": item.get("titulo"),
+        "current_index": item.get("current_index"),
+        "display_drawn_index": item.get("display_drawn_index"),
+        "queue_size": item.get("queue_size"),
+        "queue_indices": item.get("queue_indices"),
+        "active_index": item.get("active_index"),
+        "total_jobs": item.get("total_jobs"),
+        "heap_internal_free": item.get("heap_internal_free"),
+        "heap_internal_largest": item.get("heap_internal_largest"),
+        "heap_psram_free": item.get("heap_psram_free"),
+        "spotify_active": item.get("spotify_active"),
+        "boot_count": item.get("boot_count"),
+        "recovery_failures": item.get("recovery_failures"),
+        "recovery_disabled": item.get("recovery_disabled"),
+        "last_poll_ok_age_ms": item.get("last_poll_ok_age_ms"),
+        "display_heartbeat_age_ms": item.get("display_heartbeat_age_ms"),
+        "download_heartbeat_age_ms": item.get("download_heartbeat_age_ms"),
+        "poll_stack_free": item.get("poll_stack_free"),
+        "ticker_stack_free": item.get("ticker_stack_free"),
+        "telemetry_stack_free": item.get("telemetry_stack_free"),
+        "main_stack_free": item.get("main_stack_free"),
+        "dl_stack_free": item.get("dl_stack_free"),
+        "firmware": item.get("firmware")}, via)
+
+
+def _freeze_snapshot_locked(now=None) -> dict:
+    now = now or time.time()
+    ages = _board_ages_s()
+    ls = copy.deepcopy(_PERF.get("last_state"))
+    poll_age = ages.get("poll")
+    cur = (ls or {}).get("current_index")
+    drawn = (ls or {}).get("display_drawn_index")
+    evidencia = []
+    if ls is None:
+        cls = "sem_estado_placa"
+        evidencia.append("nenhum poll_status/heartbeat/download ainda")
+    elif poll_age is not None and poll_age >= 8:
+        others = [ages.get(k) for k in ("anim", "telemetry", "heartbeat")]
+        if all(v is None or v >= 8 for v in others):
+            cls = "silencio_total"
+            evidencia.append(
+                f"sem poll/anim/telemetria/heartbeat ha {poll_age}s; "
+                "placa congelada x Wi-Fi/rede nao distinguivel pelo servidor")
+        elif (ages.get("telemetry") is not None and ages["telemetry"] < 8) or \
+                (ages.get("heartbeat") is not None and ages["heartbeat"] < 8):
+            cls = "poll_morto_telemetria_viva"
+            evidencia.append(f"poll parado ha {poll_age}s com telemetria/heartbeat vivos")
+        else:
+            cls = "poll_morto_anim_viva"
+            evidencia.append(f"poll parado ha {poll_age}s com anim recente")
+    elif poll_age is not None and poll_age >= 3:
+        cls = "silencio_curto"
+        evidencia.append(f"sem poll ha {poll_age}s (nominal 0,6s)")
+    elif isinstance(cur, int) and isinstance(drawn, int) and cur - drawn >= 3:
+        cls = "poll_vivo_display_parado"
+        evidencia.append(f"current={cur} drawn={drawn} com poll vivo")
+    elif (ls or {}).get("download_heartbeat_age_ms") is not None and \
+            ls["download_heartbeat_age_ms"] > 8000:
+        cls = "download_parado_poll_vivo"
+        evidencia.append(
+            f"download heartbeat idade {ls['download_heartbeat_age_ms']}ms com poll vivo")
+    else:
+        cls = "aguardando"
+        evidencia.append("poll dentro do esperado")
+    if ls:
+        evidencia.append(
+            f"ultimo estado {ls.get('at')} via={ls.get('via')} "
+            f"track={ls.get('track_id')} titulo={ls.get('titulo')} "
+            f"current={cur} drawn={drawn} queue={ls.get('queue_size')} "
+            f"indices={ls.get('queue_indices')} active={ls.get('active_index')} "
+            f"total_jobs={ls.get('total_jobs')} heap={ls.get('heap_internal_free')}/"
+            f"{ls.get('heap_internal_largest')} ultimo_erro={ls.get('ultimo_erro')}")
+    episodio = None
+    if poll_age is not None and poll_age >= 8 and ls:
+        episodio = {"classificacao": cls, "evidencia": evidencia,
+                    "idade_silencio_s": poll_age,
+                    "ultimo_estado_at": ls.get("at"),
+                    "ultimo_estado_epoch": ls.get("epoch"),
+                    "last_state": ls,
+                    "nota": "FATAL/congelamento: palavra/indice desenhado "
+                            "registrado; texto do verso nao afirmado sem evidencia"}
+    return {"classificacao": cls, "evidencia": evidencia,
+            "idades_placa_s": ages, "last_state": ls,
+            "episodio_corrente": episodio,
+            "episodios_fechados": copy.deepcopy(_PERF["freeze_episodes"][-10:]),
+            "server_boot_id": _PROCESS_BOOT_ID,
+            "server_uptime_s": round(now - _PROCESS_STARTED_AT, 1)}
+
+
+def _diag_snapshot() -> dict:
+    with _PERF_LOCK:
+        freeze = _freeze_snapshot_locked()
+        return {
+            "poll_status": {
+                "ultimo": copy.deepcopy(_PERF.get("poll_status_last")),
+                "resumo": copy.deepcopy(_PERF["poll_status_resumo"]),
+                "ultimos_10": copy.deepcopy(_PERF["poll_status_ring"][-10:])},
+            "last_state": freeze["last_state"],
+            "freeze": freeze,
+            "contadores_placa": {
+                "bin_cancelled": _PERF["bin_cancelled"],
+                "bin_cancelled_razoes": dict(_PERF["bin_cancelled_razoes"]),
+                "bin_truncado": _PERF["bin_truncado"],
+                "bin_truncado_razoes": dict(_PERF["bin_truncado_razoes"]),
+                "bin_missing": _PERF["bin_missing"],
+                "bin_missing_razoes": dict(_PERF["bin_missing_razoes"]),
+                "bin_discarded": _PERF["bin_discarded"],
+                "bin_discarded_razoes": dict(_PERF["bin_discarded_razoes"]),
+                "bin_detalhes": copy.deepcopy(_PERF["bin_detalhes"][-20:])},
+            "recovery": {"stats": copy.deepcopy(_PERF["recovery_stats"]),
+                         "eventos": copy.deepcopy(_PERF["recovery_events"][-10:])},
+            "last_boot": copy.deepcopy(_PERF.get("last_boot")),
+            "board_ages_s": _board_ages_s()}
 
 
 def _diag_active() -> bool:
@@ -6309,6 +6506,24 @@ def _telemetry_add(events) -> int:
             ev["server_at"] = now_local().astimezone(TZ).strftime(
                 "%d/%m %H:%M:%S")
             ev["server_version"] = VERSION
+            if ev.get("kind") == "poll_status":
+                # 0.9.159: espelho opcional; nao evicta os 600.
+                with _PERF_LOCK:
+                    _poll_status_note_locked({
+                        k: ev.get(k) for k in (
+                            "track_id", "titulo", "current_index",
+                            "display_drawn_index", "queue_size",
+                            "queue_indices", "active_index", "total_jobs",
+                            "heap_internal_free", "heap_internal_largest",
+                            "heap_psram_free", "spotify_active", "boot_count",
+                            "recovery_failures", "recovery_disabled",
+                            "last_poll_ok_age_ms", "display_heartbeat_age_ms",
+                            "download_heartbeat_age_ms", "poll_stack_free",
+                            "ticker_stack_free", "telemetry_stack_free",
+                            "main_stack_free", "dl_stack_free", "firmware")},
+                        "telemetria")
+                added += 1
+                continue
             _TELEMETRY.append(ev)
             added += 1
             # 0.9.155 contadores/reentrada (sem texto antigo):
@@ -6320,58 +6535,46 @@ def _telemetry_add(events) -> int:
             # a origem provavel do texto_antigo=1 na v132.
             # animacao_voltou = 1o verso exibido apos sem_quadro.
             with _PERF_LOCK:
-                # 0.9.158: boot sintetizado de qualquer evento que
-                # carregue boot_count (heartbeat v137). O evento
-                # kind=boot do splash podia se perder e o /log
-                # ficava com boots_placa vazio mesmo com a placa
-                # viva. Dedupe por boot_id.
-                if (ev.get("kind") != "boot"
-                        and ev.get("boot_count") is not None
-                        and not any(b.get("boot_id") == ev.get("boot")
-                                    for b in _PERF["boot_events"])):
+                # 0.9.159: boot dedupado por boot_id nos dois
+                # caminhos (sintetizado do heartbeat e kind=boot),
+                # com epoch e last_boot pinado fora do anel de 30.
+                if ev.get("kind") == "boot" or ev.get("boot_count") is not None:
                     _now_b = time.time()
                     _prev_b = _PERF.get("last_board_boot_at")
-                    _PERF["boot_events"].append({
+                    _boot = {
                         "boot_id": ev.get("boot"),
                         "firmware": ev.get("firmware"),
                         "boot_count": ev.get("boot_count"),
                         "reset_reason": ev.get("reset_reason"),
-                        "reset_reason_code": ev.get(
-                            "reset_reason_code"),
-                        "previous_uptime_ms": ev.get(
-                            "previous_uptime_ms"),
-                        "recovery_failures": ev.get(
-                            "recovery_failures"),
-                        "recovery_disabled": ev.get(
-                            "recovery_disabled"),
+                        "reset_reason_code": ev.get("reset_reason_code"),
+                        "previous_uptime_ms": ev.get("previous_uptime_ms"),
+                        "recovery_failures": ev.get("recovery_failures"),
+                        "recovery_disabled": ev.get("recovery_disabled"),
                         "intervalo_desde_boot_anterior_s": (
-                            round(_now_b - _prev_b, 1)
-                            if _prev_b else None),
-                        "at": ev.get("server_at"),
-                        "via": ev.get("kind")})
-                    del _PERF["boot_events"][:-30]
-                    _PERF["last_board_boot_at"] = _now_b
+                            round(_now_b - _prev_b, 1) if _prev_b else None),
+                        "at": ev.get("server_at"), "epoch": _now_b,
+                        "via": ev.get("kind")}
+                    _existing = next(
+                        (b for b in _PERF["boot_events"]
+                         if b.get("boot_id") == _boot["boot_id"]
+                         and _boot["boot_id"]), None)
+                    if _existing is None:
+                        _PERF["boot_events"].append(_boot)
+                        del _PERF["boot_events"][:-30]
+                        _PERF["last_board_boot_at"] = _now_b
+                        _existing = _boot
+                    else:
+                        for _k, _v in _boot.items():
+                            if _v is not None:
+                                _existing[_k] = _v
+                    _PERF["last_boot"] = copy.deepcopy(_existing)
+                    _last_state_update_locked({
+                        "boot_count": _existing.get("boot_count"),
+                        "recovery_failures": _existing.get("recovery_failures"),
+                        "recovery_disabled": _existing.get("recovery_disabled"),
+                        "firmware": _existing.get("firmware")}, "boot")
                 if ev.get("kind") == "boot":
-                    _now = time.time()
-                    _prev = _PERF.get("last_board_boot_at")
-                    _PERF["boot_events"].append({
-                        "boot_id": ev.get("boot"),
-                        "firmware": ev.get("firmware"),
-                        "boot_count": ev.get("boot_count"),
-                        "reset_reason": ev.get("reset_reason"),
-                        "reset_reason_code": ev.get(
-                            "reset_reason_code"),
-                        "previous_uptime_ms": ev.get(
-                            "previous_uptime_ms"),
-                        "recovery_failures": ev.get(
-                            "recovery_failures"),
-                        "recovery_disabled": ev.get(
-                            "recovery_disabled"),
-                        "intervalo_desde_boot_anterior_s": (
-                            round(_now - _prev, 1) if _prev else None),
-                        "at": ev.get("server_at")})
-                    del _PERF["boot_events"][:-30]
-                    _PERF["last_board_boot_at"] = _now
+                    pass
                 elif ev.get("kind") in ("heartbeat",
                                         "poll_timeout"):
                     _hb = {k: ev.get(k) for k in (
@@ -6390,12 +6593,39 @@ def _telemetry_add(events) -> int:
                         "telemetry_stack_free", "main_stack_free",
                         "dl_stack_free", "boot_count",
                         "reset_reason", "reset_reason_code",
-                        "previous_uptime_ms")}
+                        "previous_uptime_ms", "recovery_failures",
+                        "recovery_disabled", "current_index",
+                        "queue_size", "queue_indices", "active_index",
+                        "total_jobs", "track_id")}
                     _hb["at"] = ev.get("server_at")
                     _hb["epoch"] = time.time()
                     if ev.get("kind") == "heartbeat":
                         _PERF["board_heartbeat"] = _hb
                         _board_seen("heartbeat")
+                        _last_state_update_locked({
+                            "track_id": _hb.get("track_id"),
+                            "current_index": _hb.get("current_index"),
+                            "display_drawn_index": _hb.get("display_drawn_index"),
+                            "queue_size": _hb.get("queue_size"),
+                            "queue_indices": _hb.get("queue_indices"),
+                            "active_index": _hb.get("active_index"),
+                            "total_jobs": _hb.get("total_jobs"),
+                            "heap_internal_free": _hb.get("heap_internal_free"),
+                            "heap_internal_largest": _hb.get("heap_internal_largest"),
+                            "heap_psram_free": _hb.get("heap_psram_free"),
+                            "spotify_active": _hb.get("spotify_active"),
+                            "boot_count": _hb.get("boot_count"),
+                            "recovery_failures": _hb.get("recovery_failures"),
+                            "recovery_disabled": _hb.get("recovery_disabled"),
+                            "last_poll_ok_age_ms": _hb.get("last_poll_ok_age_ms"),
+                            "display_heartbeat_age_ms": _hb.get("display_heartbeat_age_ms"),
+                            "download_heartbeat_age_ms": _hb.get("download_heartbeat_age_ms"),
+                            "poll_stack_free": _hb.get("poll_stack_free"),
+                            "ticker_stack_free": _hb.get("ticker_stack_free"),
+                            "telemetry_stack_free": _hb.get("telemetry_stack_free"),
+                            "main_stack_free": _hb.get("main_stack_free"),
+                            "dl_stack_free": _hb.get("dl_stack_free"),
+                            "firmware": _hb.get("firmware")}, "heartbeat")
                     else:
                         _PERF["poll_timeouts"].append(_hb)
                         del _PERF["poll_timeouts"][:-20]
@@ -6437,6 +6667,9 @@ def _telemetry_add(events) -> int:
                         "reason", "attempts", "current_index",
                         "candidate_skipped_not_ready",
                         "candidate_skipped_heap",
+                        "candidate_skipped_queue_full",
+                        "queue_indices", "active_index", "total_jobs",
+                        "cancelled_total", "display_drawn_index",
                         "seek_ignored_total", "seek_real_total",
                         "poll_stack_free", "ticker_stack_free",
                         "telemetry_stack_free", "main_stack_free",
@@ -6457,26 +6690,113 @@ def _telemetry_add(events) -> int:
                         _PERF["download_status"] = _cur
                     _PERF["download_events"].append(_dl)
                     del _PERF["download_events"][:-60]
+                    _last_state_update_locked({
+                        "track_id": _dl.get("track_id"),
+                        "current_index": _dl.get("current_index"),
+                        "display_drawn_index": _dl.get("display_drawn_index"),
+                        "queue_size": _dl.get("queue_size"),
+                        "queue_indices": _dl.get("queue_indices"),
+                        "active_index": _dl.get("active_index"),
+                        "total_jobs": _dl.get("total_jobs"),
+                        "heap_internal_free": _dl.get("heap_internal_free"),
+                        "heap_internal_largest": _dl.get("heap_internal_largest"),
+                        "heap_psram_free": _dl.get("heap_psram_free"),
+                        "recovery_failures": _dl.get("recovery_failures"),
+                        "recovery_disabled": _dl.get("recovery_disabled"),
+                        "last_poll_ok_age_ms": _dl.get("last_poll_ok_age_ms"),
+                        "display_heartbeat_age_ms": _dl.get("display_heartbeat_age_ms"),
+                        "download_heartbeat_age_ms": _dl.get("heartbeat_age_ms"),
+                        "ultimo_erro": _dl.get("last_download_error") or _dl.get("reason"),
+                        "firmware": _dl.get("firmware")}, "download")
                 elif ev.get("kind") in ("bin_truncado", "bin_missing",
-                                        "bin_discarded"):
-                    # Retry legitimo: a placa avisou que o bin
-                    # anterior nao chegou integro/foi recusado.
-                    _fk = (str(ev.get("track_id") or ""),
-                           ev.get("verse"))
-                    _PERF["board_failures"][_fk] = (
-                        time.time(), ev.get("kind"))
-                    if len(_PERF["board_failures"]) > 400:
-                        _PERF["board_failures"].pop(
-                            next(iter(_PERF["board_failures"])))
-                    if ev.get("kind") == "bin_truncado":
-                        _PERF["bin_truncado"] += 1
-                    elif ev.get("kind") == "bin_missing":
-                        _PERF["bin_missing"] += 1
-                    elif ev.get("kind") == "bin_discarded":
-                        _PERF["bin_discarded"] += 1
-                        _rz = str(ev.get("reason") or "?")
-                        _PERF["bin_discarded_razoes"][_rz] = \
-                            _PERF["bin_discarded_razoes"].get(_rz, 0) + 1
+                                        "bin_discarded", "bin_cancelled"):
+                    _kind = ev.get("kind")
+                    _detail = {
+                        "kind": _kind, "at": ev.get("server_at"),
+                        "epoch": time.time(),
+                        "track_id": _cap_str(ev.get("track_id")),
+                        "verse": ev.get("verse"),
+                        "reason": _cap_str(ev.get("reason") or "?", 64),
+                        "http": ev.get("http"),
+                        "expected_bytes": ev.get("expected_bytes"),
+                        "received_bytes": ev.get("received_bytes"),
+                        "phase": _cap_str(ev.get("phase"), 32),
+                        "current_index": ev.get("current_index"),
+                        "queue_size": ev.get("queue_size"),
+                        "queue_indices": ev.get("queue_indices"),
+                        "active_index": ev.get("active_index"),
+                        "total_jobs": ev.get("total_jobs"),
+                        "attempts": ev.get("attempts"),
+                        "download_ms": ev.get("download_ms"),
+                        "conn_reused": ev.get("conn_reused"),
+                        "headers_ms": ev.get("headers_ms"),
+                        "firmware": ev.get("firmware"), "boot": ev.get("boot")}
+                    _PERF["bin_detalhes"].append(_detail)
+                    del _PERF["bin_detalhes"][:-60]
+                    if _kind == "bin_cancelled":
+                        # Cancelado nao e retry legitimo de duplicado.
+                        _PERF["bin_cancelled"] += 1
+                        _reason_note(_PERF["bin_cancelled_razoes"],
+                                     _detail["reason"])
+                    else:
+                        _fk = (str(ev.get("track_id") or ""), ev.get("verse"))
+                        _PERF["board_failures"][_fk] = (time.time(), _kind)
+                        if len(_PERF["board_failures"]) > 400:
+                            _PERF["board_failures"].pop(
+                                next(iter(_PERF["board_failures"])))
+                        _PERF[_kind] += 1
+                        _reason_note(_PERF[_kind + "_razoes"], _detail["reason"])
+                    _last_state_update_locked({
+                        "track_id": _detail["track_id"],
+                        "current_index": _detail["current_index"],
+                        "queue_size": _detail["queue_size"],
+                        "queue_indices": _detail["queue_indices"],
+                        "active_index": _detail["active_index"],
+                        "total_jobs": _detail["total_jobs"],
+                        "ultimo_erro": f"{_kind}:{_detail['reason']} "
+                                       f"verso={_detail['verse']} "
+                                       f"esperado={_detail['expected_bytes']} "
+                                       f"recebido={_detail['received_bytes']}",
+                        "firmware": ev.get("firmware")}, _kind)
+                elif ev.get("kind") == "recovery":
+                    _rec = {
+                        "at": ev.get("server_at"), "epoch": time.time(),
+                        "track_id": _cap_str(ev.get("track_id")),
+                        "verse": ev.get("verse"),
+                        "reason": _cap_str(ev.get("reason") or "?", 64),
+                        "result": _cap_str(ev.get("result") or "iniciou", 32),
+                        "attempts_total": ev.get("attempts_total"),
+                        "failures_consecutive": ev.get(
+                            "failures_consecutive", ev.get("recovery_failures")),
+                        "gate_wait_ms": ev.get("gate_wait_ms"),
+                        "recovery_disabled": ev.get("recovery_disabled"),
+                        "stuck_ms": ev.get("stuck_ms"),
+                        "queue_size": ev.get("queue_size"),
+                        "current_index": ev.get("current_index"),
+                        "firmware": ev.get("firmware"), "boot": ev.get("boot")}
+                    _PERF["recovery_events"].append(_rec)
+                    del _PERF["recovery_events"][:-30]
+                    _st = _PERF["recovery_stats"]
+                    if _rec["result"] == "iniciou":
+                        _st["tentativas"] += 1
+                    elif _rec["result"] == "gate_bloqueado":
+                        _st["gate_bloqueado"] += 1
+                    elif _rec["result"] == "parou_apos_3":
+                        _st["parou_apos_3"] += 1
+                    elif _rec["result"] == "estavel_zerou":
+                        _st["estavel_zerou"] += 1
+                        _st["consecutivas"] = 0
+                    if isinstance(_rec["failures_consecutive"], (int, float)):
+                        _st["consecutivas"] = int(_rec["failures_consecutive"])
+                    _st["ultimo"] = _rec
+                    _last_state_update_locked({
+                        "track_id": _rec["track_id"],
+                        "current_index": _rec["current_index"],
+                        "queue_size": _rec["queue_size"],
+                        "recovery_failures": _rec["failures_consecutive"],
+                        "recovery_disabled": _rec["recovery_disabled"],
+                        "ultimo_erro": f"recovery:{_rec['result']}:{_rec['reason']}",
+                        "firmware": ev.get("firmware")}, "recovery")
                 elif ev.get("kind") == "sem_quadro":
                     _PERF["sem_quadro"] += 1
                     if _PERF["aguardando_animacao_desde"] is None:
@@ -6532,7 +6852,12 @@ def _telemetry_text() -> str:
             "cache_hits", "cache_misses", "first_render_ms",
             "first_render_uptime_s", "duplicate_sends", "retry_sends",
             "bin_truncado", "bin_missing", "bin_discarded",
-            "bin_discarded_razoes",
+            "bin_discarded_razoes", "bin_cancelled",
+            "bin_cancelled_razoes", "bin_truncado_razoes",
+            "bin_missing_razoes", "bin_detalhes", "recovery_events",
+            "recovery_stats", "poll_status_last", "poll_status_ring",
+            "poll_status_resumo", "last_state", "freeze_episodes",
+            "last_boot",
             "sem_quadro", "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
@@ -6552,7 +6877,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.158] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.159] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -6575,7 +6900,7 @@ def _telemetry_text() -> str:
         f"idades_placa_s={_board_ages_s()}",
         f"[resumo] sem_quadro={_perf['sem_quadro']} "
         f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v137: tem que ser 0) | "
+        f"(v138: tem que ser 0) | "
         f"fallback_legado={_perf['fallback_legado']} | "
         f"pedidos_indice_invalido="
         f"{_perf['pedidos_indice_invalido']} | "
@@ -6590,10 +6915,22 @@ def _telemetry_text() -> str:
         f"[http] {_http_stats_snapshot()}",
         f"[resumo] bin_descartado_placa={_perf['bin_discarded']} "
         f"razoes={_perf['bin_discarded_razoes']}",
+        f"[poll_status] ultimo={_perf.get('poll_status_last')} | "
+        f"resumo={_perf.get('poll_status_resumo')} | "
+        f"ultimos_10={list(_perf.get('poll_status_ring') or [])[-10:]}",
+        f"[last_state/FREEZE] {_diag_snapshot()['freeze']}",
+        f"[recovery] stats={_perf.get('recovery_stats')} | "
+        f"eventos={list(_perf.get('recovery_events') or [])[-10:]}",
+        f"[bin_cancelado] total={_perf.get('bin_cancelled')} "
+        f"razoes={_perf.get('bin_cancelled_razoes')} | "
+        f"truncado_razoes={_perf.get('bin_truncado_razoes')} | "
+        f"missing_razoes={_perf.get('bin_missing_razoes')} | "
+        f"detalhes={list(_perf.get('bin_detalhes') or [])[-20:]}",
+        f"[boot] ultimo={_perf.get('last_boot')}",
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v137, toque uma musica "
+                "grave o firmware TESTE A v138, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -6673,7 +7010,8 @@ def _telemetry_text() -> str:
                 f"recovery_failures={ev.get('recovery_failures')} "
                 f"recovery_disabled={ev.get('recovery_disabled')} "
                 f"firmware={ev.get('firmware')} boot={ev.get('boot')}")
-        elif kind in ("bin_missing", "bin_truncado", "bin_discarded", "fallback",
+        elif kind in ("bin_missing", "bin_truncado", "bin_discarded",
+                      "bin_cancelled", "fallback",
                       "sem_quadro", "animacao_voltou",
                       "poll_watchdog", "download_watchdog",
                       "download_timeout", "recovery",
@@ -6682,7 +7020,13 @@ def _telemetry_text() -> str:
                 f"[{ev['server_at']}] {kind} verso {ev.get('verse')} "
                 f"faixa=[{ev.get('track_id')}] "
                 f"motivo={ev.get('reason') or '-'} "
+                f"resultado={ev.get('result') or '-'} "
                 f"http={ev.get('http')} "
+                f"esperado={ev.get('expected_bytes')} "
+                f"recebido={ev.get('received_bytes')} "
+                f"fase={ev.get('phase')} current={ev.get('current_index')} "
+                f"queue={ev.get('queue_size')} indices={ev.get('queue_indices')} "
+                f"active={ev.get('active_index')} total_jobs={ev.get('total_jobs')} "
                 f"atraso_ms={ev.get('delay_sung_ms')} "
                 f"firmware={ev.get('firmware')} boot={ev.get('boot')} "
                 f"recovery_failures={ev.get('recovery_failures')}")
@@ -7861,7 +8205,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.158"
+    server_version = "Ivazildo/0.9.159"
     timeout = 15
 
     def _send_all(self, data: bytes) -> bool:
@@ -8057,6 +8401,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                                "board_heartbeat"),
                            "download_status": _PERF.get(
                                "download_status"),
+                           "diag": _diag_snapshot(),
                            "spotify": spotify_status(),
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
@@ -8126,6 +8471,49 @@ class HealthHandler(BaseHTTPRequestHandler):
         """
         _board_seen("poll")
         params = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        # 0.9.159 Parte A: poll_status a cada poll via query.
+        # Parse com clamp, independente de bt; resposta inalterada.
+        if params.get("ps") or params.get("ci"):
+            def _pint(key, lo, hi):
+                try:
+                    return max(lo, min(hi, int(params[key][0])))
+                except (KeyError, IndexError, ValueError):
+                    return None
+            _qi = []
+            for _part in ((params.get("qi") or [""])[0].split(",")[:16]):
+                try:
+                    _v = int(_part)
+                except ValueError:
+                    continue
+                if -1 <= _v <= 999:
+                    _qi.append(_v)
+            with _PERF_LOCK:
+                _poll_status_note_locked({
+                    "track_id": _cap_str((params.get("bt") or [None])[0]),
+                    "current_index": _pint("ci", -2, 999),
+                    "display_drawn_index": _pint("di", -2, 999),
+                    "queue_size": _pint("qs", 0, 99),
+                    "queue_indices": _qi,
+                    "active_index": _pint("ai", -999, 999),
+                    "total_jobs": _pint("tj", 0, 99),
+                    "heap_internal_free": _pint("ih", 0, 16777216),
+                    "heap_internal_largest": _pint("il", 0, 16777216),
+                    "heap_psram_free": _pint("pf", 0, 16777216),
+                    "last_poll_ok_age_ms": _pint("pa", -1, 10000000),
+                    "display_heartbeat_age_ms": _pint("dh", -1, 10000000),
+                    "download_heartbeat_age_ms": _pint("lh", -1, 10000000),
+                    "spotify_active": bool(_pint("sa", 0, 1)),
+                    "boot_count": _pint("bc", 0, 1000000),
+                    "recovery_failures": _pint("rf", 0, 1000000),
+                    "recovery_disabled": bool(_pint("rd", 0, 1)),
+                    "poll_stack_free": _pint("sp", -1, 1048576),
+                    "ticker_stack_free": _pint("st", -1, 1048576),
+                    "telemetry_stack_free": _pint("se", -1, 1048576),
+                    "main_stack_free": _pint("sm", -1, 1048576),
+                    "dl_stack_free": _pint("sd", -1, 1048576),
+                    "firmware": ("TESTE A v" + str(_pint("fw", 0, 9999))
+                                 if _pint("fw", 0, 9999) else None)},
+                    "poll")
         if "bt" in params:  # telemetria da placa (v125)
             def _int(key):
                 try:
@@ -8449,7 +8837,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             + html.escape(json.dumps(_spotify_auth_diag(),
                                      ensure_ascii=False, indent=1))
             + "</pre>"
-            "<h3>TESTE A v137 — telemetria da placa (copie e mande "
+            "<h3>TESTE A v138 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
             "horario cantado; negativo = antes. lead_ms e a "
