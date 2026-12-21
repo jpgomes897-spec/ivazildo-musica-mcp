@@ -56,7 +56,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.156"
+VERSION = "0.9.157"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5216,7 +5216,9 @@ _KIN_ERROR = None  # 0.9.89: ultimo erro kin (traceback) p/ diagnostico
 _PERF: dict[str, Any] = {
     "renders": [], "cache_hits": 0, "cache_misses": 0,
     "first_render_ms": None, "first_render_uptime_s": None,
-    "sends": {}, "duplicate_sends": 0, "track_changes": [],
+    "sends": {}, "duplicate_sends": 0, "retry_sends": 0,
+    "board_failures": {}, "bin_truncado": 0, "bin_missing": 0,
+    "track_changes": [],
     "sem_quadro": 0, "fallback_antigo": 0,
     "fallback_legado": 0, "pedidos_indice_invalido": 0,
     "boot_events": [], "last_board_boot_at": None,
@@ -5258,6 +5260,8 @@ def _avg(vals):
 
 
 _ANIM_STATS = {"requests": 0, "ok_200": 0, "not_found_404": 0,
+               "sent_ok": 0, "write_errors": 0, "bytes_sent": 0,
+               "not_modified_304": 0,
                "last_status": None, "last_index": None, "last_at": None,
                "last_bytes": None, "renders": 0, "render_errors": 0,
                "render_last_ms": None, "render_last_index": None,
@@ -5289,12 +5293,19 @@ _EVENT_LOG_LOCK = threading.Lock()
 _BOARD_LAST_SEEN_AT = 0.0
 _BOARD_LAST_POLL_AT = 0.0
 _BOARD_LAST_ANIM_AT = 0.0
+_BOARD_LAST_TELEMETRY_AT = 0.0
+_BOARD_LAST_HEARTBEAT_AT = 0.0
 
 
 def _board_seen(kind: str = "poll") -> None:
+    # 0.9.157: vidas separadas. Telemetria/download vivos NAO
+    # provam poll vivo; na v135 o download seguiu ate 09:55:25
+    # com poll/telemetria parados desde 09:54:17 e o servidor
+    # pre-gerou a musica inteira como se estivesse tudo bem.
     global _BOARD_LAST_SEEN_AT, _BOARD_LAST_POLL_AT, _BOARD_LAST_ANIM_AT
+    global _BOARD_LAST_TELEMETRY_AT, _BOARD_LAST_HEARTBEAT_AT
     now = time.time()
-    if kind != "anim" and _BOARD_LAST_POLL_AT:
+    if kind == "poll" and _BOARD_LAST_POLL_AT:
         gap = now - _BOARD_LAST_POLL_AT
         if gap > 30:
             # 0.9.153: poll voltou = letra destravou; animacao
@@ -5311,14 +5322,30 @@ def _board_seen(kind: str = "poll") -> None:
     _BOARD_LAST_SEEN_AT = now
     if kind == "anim":
         _BOARD_LAST_ANIM_AT = now
+    elif kind == "telemetry":
+        _BOARD_LAST_TELEMETRY_AT = now
+    elif kind == "heartbeat":
+        _BOARD_LAST_TELEMETRY_AT = now
+        _BOARD_LAST_HEARTBEAT_AT = now
     else:
         _BOARD_LAST_POLL_AT = now
 
 
 def _board_age_s() -> float | None:
-    if not _BOARD_LAST_SEEN_AT:
+    """Idade do POLL (nao de qualquer contato da placa)."""
+    if not _BOARD_LAST_POLL_AT:
         return None
-    return max(0.0, time.time() - _BOARD_LAST_SEEN_AT)
+    return max(0.0, time.time() - _BOARD_LAST_POLL_AT)
+
+
+def _board_ages_s() -> dict[str, float | None]:
+    now = time.time()
+    def age(v):
+        return round(now - v, 1) if v else None
+    return {"poll": age(_BOARD_LAST_POLL_AT),
+            "anim": age(_BOARD_LAST_ANIM_AT),
+            "telemetry": age(_BOARD_LAST_TELEMETRY_AT),
+            "heartbeat": age(_BOARD_LAST_HEARTBEAT_AT)}
 
 
 def _diag_active() -> bool:
@@ -6264,6 +6291,7 @@ def _telemetry_add(events) -> int:
                         "heap_internal_largest",
                         "heap_psram_free", "stuck_ms")}
                     _hb["at"] = ev.get("server_at")
+                    _hb["epoch"] = time.time()
                     if ev.get("kind") == "heartbeat":
                         _PERF["board_heartbeat"] = _hb
                     else:
@@ -6304,17 +6332,40 @@ def _telemetry_add(events) -> int:
                         "last_download_error_index",
                         "last_download_error_age_ms",
                         "recovery_failures", "recovery_disabled",
-                        "reason", "attempts", "current_index")}
+                        "reason", "attempts", "current_index",
+                        "candidate_skipped_not_ready",
+                        "candidate_skipped_heap",
+                        "seek_ignored_total", "seek_real_total",
+                        "poll_stack_free", "ticker_stack_free",
+                        "telemetry_stack_free", "main_stack_free",
+                        "heap_psram_free")}
                     _dl["at"] = ev.get("server_at")
                     _PERF["download_status"] = _dl
                     _PERF["download_events"].append(_dl)
                     del _PERF["download_events"][:-60]
+                elif ev.get("kind") in ("bin_truncado", "bin_missing",
+                                        "bin_discarded"):
+                    # Retry legitimo: a placa avisou que o bin
+                    # anterior nao chegou integro/foi recusado.
+                    _fk = (str(ev.get("track_id") or ""),
+                           ev.get("verse"))
+                    _PERF["board_failures"][_fk] = (
+                        time.time(), ev.get("kind"))
+                    if len(_PERF["board_failures"]) > 400:
+                        _PERF["board_failures"].pop(
+                            next(iter(_PERF["board_failures"])))
+                    if ev.get("kind") == "bin_truncado":
+                        _PERF["bin_truncado"] += 1
+                    elif ev.get("kind") == "bin_missing":
+                        _PERF["bin_missing"] += 1
                 elif ev.get("kind") == "sem_quadro":
                     _PERF["sem_quadro"] += 1
                     if _PERF["aguardando_animacao_desde"] is None:
                         _PERF["aguardando_animacao_desde"] = time.time()
                 elif ev.get("kind") == "fallback":
-                    if "v135" in str(ev.get("firmware") or ""):
+                    _m = re.search(r"v(\d+)",
+                                   str(ev.get("firmware") or ""))
+                    if _m and int(_m.group(1)) >= 135:
                         _PERF["fallback_antigo"] += 1
                     else:
                         _PERF["fallback_legado"] += 1
@@ -6360,7 +6411,8 @@ def _telemetry_text() -> str:
         _renders = list(_PERF["renders"])
         _perf = {k: _PERF[k] for k in (
             "cache_hits", "cache_misses", "first_render_ms",
-            "first_render_uptime_s", "duplicate_sends",
+            "first_render_uptime_s", "duplicate_sends", "retry_sends",
+            "bin_truncado", "bin_missing",
             "sem_quadro", "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
@@ -6380,7 +6432,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.156] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.157] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -6394,10 +6446,16 @@ def _telemetry_text() -> str:
         f"max={max(_dl) if _dl else None} n={len(_dl)} | "
         f"cache hit={_perf['cache_hits']} "
         f"miss={_perf['cache_misses']} | "
-        f"envios_duplicados={_perf['duplicate_sends']}",
+        f"envios_duplicados={_perf['duplicate_sends']} "
+        f"retry_legitimo={_perf['retry_sends']} "
+        f"bin_truncado_placa={_perf['bin_truncado']} "
+        f"bin_missing_placa={_perf['bin_missing']} "
+        f"truncado_servidor={_ANIM_STATS['write_errors']} "
+        f"enviados_ok={_ANIM_STATS['sent_ok']} "
+        f"idades_placa_s={_board_ages_s()}",
         f"[resumo] sem_quadro={_perf['sem_quadro']} "
         f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v135: tem que ser 0) | "
+        f"(v136: tem que ser 0) | "
         f"fallback_legado={_perf['fallback_legado']} | "
         f"pedidos_indice_invalido="
         f"{_perf['pedidos_indice_invalido']} | "
@@ -6412,7 +6470,7 @@ def _telemetry_text() -> str:
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v135, toque uma musica "
+                "grave o firmware TESTE A v136, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -6492,7 +6550,7 @@ def _telemetry_text() -> str:
                 f"recovery_failures={ev.get('recovery_failures')} "
                 f"recovery_disabled={ev.get('recovery_disabled')} "
                 f"firmware={ev.get('firmware')} boot={ev.get('boot')}")
-        elif kind in ("bin_missing", "bin_discarded", "fallback",
+        elif kind in ("bin_missing", "bin_truncado", "bin_discarded", "fallback",
                       "sem_quadro", "animacao_voltou",
                       "poll_watchdog", "download_watchdog",
                       "download_timeout", "recovery",
@@ -6516,6 +6574,18 @@ _CLIP_PLAN_CACHE: dict[tuple, list] = {}
 # (texto, palavra escolhida, icone, estilo, fundo, particulas).
 _VERSE_PLAN_LOG: list[dict[str, Any]] = []
 
+_ESTILO_BIN_KEY_VERSION = "kin5-ss1-0.9.155"  # bytes KIN5 inalterados
+
+
+def _estilo_bin_key(entry, i):
+    theme = entry.get("teste_a_theme") or {}
+    return (_ESTILO_BIN_KEY_VERSION, entry.get("lyrics_key"), i,
+            theme.get("theme"), theme.get("light"),
+            theme.get("accent"),
+            entry.get("title", "") if i == -1 else "",
+            entry.get("artist", "") if i == -1 else "")
+
+
 def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', genres=None, energy=None, bpm=None, focus_idx=None, energy_source=None, bpm_source=None, analysis_lines=None, language_info=None, log_unmatched=True, force=False) -> None:
     # 0.9.46: toda faixa gera KIN1 ja no setup; sem letra sincronizada
     # ainda sai a intro poster (indice -1) em vez de 404/fallback.
@@ -6536,8 +6606,11 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
     _estilo = _teste_a_track(title, artist)
     # 0.9.149: estilo uma-palavra nao usa plano/traducao do kin;
     # chave sem analysis evita limpar bins quando a traducao chega.
-    _key = ((_lyr_hash, title, artist, tuple(genres or ()), energy,
-             bpm, "estilo-palavra-0.9.149") if _estilo else
+    # 0.9.157: genres/energy/bpm nao mudam o bin uma-palavra;
+    # inclui-los na chave fazia setup inline x background
+    # limpar e re-renderizar os mesmos bins.
+    _key = ((_lyr_hash, title, artist,
+             "estilo-palavra-0.9.149") if _estilo else
             (_lyr_hash, _ana_hash, title, artist, tuple(genres or ()),
              energy, bpm, energy_source, bpm_source,
              "deterministico-local-0.9.144"))
@@ -6548,10 +6621,12 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
         _teste_theme = (_teste_a_theme_for(
             track_id, lines, title, artist, genres=genres,
             energy=energy, bpm=bpm) if _estilo else None)
-        _keep_intro = (cur["bins"].get(-1) if cur and cur.get("title") == title
-                       and cur.get("artist") == artist
-                       and cur.get("teste_a_theme") == _teste_theme
-                       else None)
+        _keep_bins = (dict(cur.get("bins") or {})
+                      if cur and cur.get("lyrics_key") == _lyr_hash
+                      and cur.get("title") == title
+                      and cur.get("artist") == artist
+                      and cur.get("teste_a_theme") == _teste_theme
+                      else {})
         pack = plan = None
         try:
             if _estilo:
@@ -6640,7 +6715,7 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
                                  "teste_a": _estilo,
                                  "lyrics_key": _lyr_hash,
                                  "teste_a_theme": _teste_theme,
-                                 "bins": ({-1: _keep_intro} if _keep_intro else {}),
+                                 "bins": _keep_bins,
                                  "rendering": set(), "key": _key,
                                  "title": title, "artist": artist,
                                  "language": dict(language_info or {})}
@@ -6682,20 +6757,24 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                 and i < _f[1] - _ANIM_BEHIND_VERSES:
             return None  # 0.9.143: so passado alem da janela
         entry["rendering"].add(i)
+        _entry_ref = entry
         lines, pack, plan = entry["lines"], entry["pack"], entry["plan"]
         title, artist = entry.get("title", ""), entry.get("artist", "")
         teste_a = bool(entry.get("teste_a"))
         teste_theme = entry.get("teste_a_theme")
         _bin_key = None
         if teste_a and teste_theme:
-            _bin_key = ("kin5-ss1-0.9.155", entry.get("lyrics_key"), i,
-                        teste_theme.get("theme"),
-                        teste_theme.get("light"),
-                        teste_theme.get("accent"),
-                        title if i == -1 else "",
-                        artist if i == -1 else "")
+            _bin_key = _estilo_bin_key(entry, i)
             _hit = _ESTILO_BIN_CACHE.get(_bin_key)
             if _hit:
+                _ESTILO_BIN_CACHE.pop(_bin_key, None)
+                _ESTILO_BIN_CACHE[_bin_key] = _hit  # LRU real
+                entry["bins"][i] = _hit
+                _perf_note_render(track_id, i, 0, fila_ms,
+                                  len(_hit), True)
+                entry["rendering"].discard(i)
+                return _hit
+            if False:
                 entry["bins"][i] = _hit
                 entry["rendering"].discard(i)
                 _perf_note_render(track_id, i, 0, fila_ms,
@@ -6711,7 +6790,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
             if track_id != _SPOTIFY.get("lyrics_track_id"):
                 return True
             entry = _ANIM_CACHE.get(track_id)
-            if not entry:
+            if entry is not _entry_ref:
                 return True
             _f = _ANIM_AHEAD_STATE.get("focus")
             if not _f or _f[0] != track_id:
@@ -6752,7 +6831,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                       else _KIN.verse_frames(tup, i, plan, pack,
                                              cancel=_should_cancel))
         with _ANIM_LOCK:
-            _stale = (track_id not in _ANIM_CACHE
+            _stale = (_ANIM_CACHE.get(track_id) is not _entry_ref
                       or track_id != _SPOTIFY.get("lyrics_track_id"))
             _f2 = _ANIM_AHEAD_STATE.get("focus")
             if i >= 0 and _f2 and _f2[0] == track_id \
@@ -6790,6 +6869,9 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
         _ANIM_STATS["render_last_index"] = i
         _ANIM_STATS["render_last_at"] = fmt_dt()
         entry = _ANIM_CACHE.get(track_id)
+        if entry is not _entry_ref:
+            entry = None
+            data = None
         if data and track_id != _SPOTIFY.get("lyrics_track_id"):
             _log_event("troca-descartado",
                        f"render verso {i} [{track_id}] descartado "
@@ -6820,7 +6902,8 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
 # fallback). Bonus atual+6..+8 cobre a fila ja enviada a placa, mas so
 # depois da janela de 5. /anim nunca renderiza inline (era o travamento:
 # handler renderizava por segundos e a placa desistia).
-_ANIM_AHEAD_VERSES = 200  # 0.9.153: pre-gera a musica inteira (prioridade atual>proximo>futuros); KIN5 ~9KB
+_ANIM_AHEAD_VERSES = 16  # 0.9.157: horizonte atual+16 e ate 60s; musica inteira sufocava HTTP no Render free
+_ANIM_AHEAD_HORIZON_MS = 60000
 _ANIM_AHEAD_EXTRA = 0
 # 0.9.142: 1 worker. No Render free (0,1 CPU) 2 workers de
 # render disputavam a mesma CPU e cada verso demorava ~o dobro
@@ -6860,10 +6943,12 @@ def _anim_ahead_rank(item: tuple[str, int]) -> tuple:
         return (0, 0.75, i) if _intro_window_active() else (8, 0.0, i)
     if i > f:
         d = i - f
+        if item in _ANIM_AHEAD_STATE["urgent"]:
+            # Pedido explicito da placa: depois de atual/proximo/
+            # intro pronta, antes da pre-geracao futura comum.
+            return (1, 0.9 + d / 100.0, i)
         if d <= _ANIM_AHEAD_VERSES:
             return (1, float(d), i)
-        if item in _ANIM_AHEAD_STATE["urgent"]:
-            return (2, float(d), i)
         return (3, float(d), i)
     if item in _ANIM_AHEAD_STATE["urgent"]:
         return (1, 0.5 + (f - i) / 100.0, i)  # placa alcancando atraso
@@ -6890,6 +6975,11 @@ def _anim_ahead_prune() -> None:
                 continue  # passado alem da janela: nao renderiza
             if i > focus[1] + _ANIM_AHEAD_VERSES + _ANIM_AHEAD_EXTRA:
                 continue
+            if i > focus[1] + 1 and focus[1] >= 0 \
+                    and focus[1] < len(entry["lines"]) \
+                    and int(entry["lines"][i][0]) > \
+                    int(entry["lines"][focus[1]][0]) + _ANIM_AHEAD_HORIZON_MS:
+                continue
         keep.add((tid, i))
     _ANIM_AHEAD_STATE["pending"] = keep
     _ANIM_AHEAD_STATE["urgent"] &= keep
@@ -6907,13 +6997,12 @@ def _anim_ahead_worker() -> None:
                     return
                 _age = _board_age_s()
                 if _age is not None and _age > 6.0:
-                    # 21:59-22:03: placa parou de poll-ar e o
-                    # servidor renderizou ate o verso 15 a toa.
-                    _ANIM_AHEAD_STATE["pending"].clear()
-                    _ANIM_AHEAD_STATE["urgent"].clear()
+                    # Poll parado pausa SEM apagar a fila: quando
+                    # a placa voltar, atual/proximo continuam
+                    # priorizados em vez de recomecar do zero.
                     _log_event("render-pausado",
                                f"sem poll da placa ha {_age:.0f}s; "
-                               "pre-render parado ate ela voltar")
+                               "pre-render pausado, fila preservada")
                     return
                 item = min(_ANIM_AHEAD_STATE["pending"],
                            key=_anim_ahead_rank)
@@ -6974,8 +7063,14 @@ def _anim_ahead(track_id: str, idx: int | None = None,
         n = len(entry["lines"])
         if focus[0] == track_id:
             f = focus[1]
-            window = ([-1] if f == -1 else []) + list(range(
-                max(f, 0), max(f, 0) + _ANIM_AHEAD_VERSES + _ANIM_AHEAD_EXTRA + 1))  # intro ja pre-renderiza 0..6
+            _base = max(f, 0)
+            _base_ms = (int(entry["lines"][_base][0])
+                        if _base < len(entry["lines"]) else 0)
+            window = ([-1] if f == -1 else []) + [
+                j for j in range(_base, _base + _ANIM_AHEAD_VERSES + 1)
+                if j < n and (j <= _base + 1 or
+                              int(entry["lines"][j][0]) <=
+                              _base_ms + _ANIM_AHEAD_HORIZON_MS)]
             for j in window:
                 if (j == -1 or 0 <= j < n) and j not in entry["bins"] \
                         and j not in entry["rendering"] \
@@ -7000,8 +7095,14 @@ def _anim_ahead(track_id: str, idx: int | None = None,
         spawn = max(0, want_workers - _ANIM_AHEAD_STATE["workers"])
         _ANIM_AHEAD_STATE["workers"] += spawn
     for k in range(spawn):
-        threading.Thread(target=_anim_ahead_worker, daemon=True,
-                         name=f"kin-render-{k}").start()
+        try:
+            threading.Thread(target=_anim_ahead_worker, daemon=True,
+                             name=f"kin-render-{k}").start()
+        except Exception:  # noqa: BLE001
+            with _ANIM_LOCK:
+                _ANIM_AHEAD_STATE["workers"] = max(
+                    0, _ANIM_AHEAD_STATE["workers"] - 1)
+            log.exception("nao criou worker de render")
 
 
 def _anim_ahead_status() -> dict[str, Any]:
@@ -7029,6 +7130,8 @@ def _anim_ahead_status() -> dict[str, Any]:
                                      if _BOARD_LAST_POLL_AT else None),
                 "board_anim_age_s": (round(time.time() - _BOARD_LAST_ANIM_AT, 1)
                                      if _BOARD_LAST_ANIM_AT else None),
+                "board_ages_s": _board_ages_s(),
+                "horizon_ms": _ANIM_AHEAD_HORIZON_MS,
                 "lead_ms": SPOTIFY_LYRICS_LEAD_MS,
                 "progress_age_cap_ms": SPOTIFY_PROGRESS_AGE_CAP_MS}
 
@@ -7062,13 +7165,11 @@ def _anim_cached(track_id: str, i: int) -> bytes | None:
         # custa render; bin KIN4 pequeno nao trava a fila.
         theme = entry.get("teste_a_theme")
         if entry.get("teste_a") and theme:
-            key = ("kin5-ss1-0.9.155", entry.get("lyrics_key"), i,
-                   theme.get("theme"), theme.get("light"),
-                   theme.get("accent"),
-                   entry.get("title", "") if i == -1 else "",
-                   entry.get("artist", "") if i == -1 else "")
+            key = _estilo_bin_key(entry, i)
             hit = _ESTILO_BIN_CACHE.get(key)
             if hit:
+                _ESTILO_BIN_CACHE.pop(key, None)
+                _ESTILO_BIN_CACHE[key] = hit
                 entry["bins"][i] = hit
                 return hit
         if i >= 0 and _f and _f[0] == track_id \
@@ -7092,13 +7193,7 @@ def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
         ready = bool(entry and i in entry.get("bins", {}))
         if not ready and entry and entry.get("teste_a") \
                 and entry.get("teste_a_theme"):
-            _th = entry["teste_a_theme"]
-            ready = ("kin5-ss1-0.9.155", entry.get("lyrics_key"), i,
-                     _th.get("theme"), _th.get("light"),
-                     _th.get("accent"),
-                     entry.get("title", "") if i == -1 else "",
-                     entry.get("artist", "") if i == -1 else "") \
-                in _ESTILO_BIN_CACHE
+            ready = _estilo_bin_key(entry, i) in _ESTILO_BIN_CACHE
     # 0.9.150: no estilo uma-palavra o campo anim nao depende do
     # setup ter terminado; sem isto o quadro podia sair sem anim e
     # a placa nem pedia o .bin (requests=0).
@@ -7477,7 +7572,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                         analysis_lines=lines,
                         language_info=dict(_LYRICS_LANG),
                         log_unmatched=False)
-    _anim_ahead(track_id, idx)
+    _anim_ahead(track_id, real_idx if forced_intro else idx)
     translation = next_translation = ""  # 0.9.134: sem traducao na tela
     theme = "" if _teste_a_track() else (
         str(_SPOTIFY.get("story_theme") or "") or story_theme_for(
@@ -7497,7 +7592,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
     # primeiros versos p/ pre-download; antes a fila saia vazia
     # e a placa so tinha a intro, sem baixar verso 0..+6.
     q_lo = real_idx if forced_intro else max(0, idx)
-    for qi in range(q_lo, min(len(lines), q_lo + 9)):  # atual + 8 seguintes (pre-download; nunca passados)
+    for qi in range(q_lo, min(len(lines), q_lo + 7)):  # 0.9.157 atual+6: menos JSON/cJSON na placa
         q_start = int(lines[qi][0])
         q_end = (int(lines[qi + 1][0]) if qi + 1 < len(lines)
                  else int(state.get("duration_ms") or 0))
@@ -7621,7 +7716,7 @@ def spotify_status() -> dict[str, Any]:
             "anim_ahead": _anim_ahead_status(),
             "diag_mode": _diag_active(),
             "board": dict(_BOARD),
-            "frames_sent": _ANIM_STATS["ok_200"],
+            "frames_sent": _ANIM_STATS["sent_ok"],
             "frames_discarded": _ANIM_STATS["not_found_404"],
             "last_frame_sent": {"index": _ANIM_STATS["last_index"],
                                 "at": _ANIM_STATS["last_at"],
@@ -7632,6 +7727,23 @@ def spotify_status() -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- transporte
 class HealthHandler(BaseHTTPRequestHandler):
+    # 0.9.157: HTTP/1.1 de verdade. Antes respondia HTTP/1.0
+    # dizendo keep-alive; cada /anim pagava conexao nova na
+    # borda e pressionava heap/TLS da placa.
+    protocol_version = "HTTP/1.1"
+    server_version = "Ivazildo/0.9.157"
+    timeout = 15
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(15)
+            import socket as _sock
+            self.connection.setsockopt(
+                _sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+        except Exception:  # noqa: BLE001
+            pass
+
     def do_POST(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/device/telemetry":
@@ -7639,7 +7751,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        _board_seen("poll")
+        _board_seen("telemetry")
         raw = b""
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             # 0.9.151: firmware v129 mandava POST chunked; o
@@ -7822,7 +7934,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             i = int(file_q.removesuffix(".bin"))
         except Exception:  # noqa: BLE001
             _anim_stats_note(404, None)
-            self.send_response(404); self.send_header("Content-Length","1"); self.send_header("Connection","keep-alive"); self.end_headers(); self.wfile.write(b"0"); return
+            self.send_response(404); self.send_header("Content-Length","1"); self.send_header("Cache-Control","no-store"); self.send_header("X-Anim-Reason","bad-path"); self.end_headers(); self.wfile.write(b"0"); return
         if i < -1:
             # Pedido invalido (v132 logou -2): 404 rapido, sem
             # acordar setup/worker e sem deslocar o foco.
@@ -7834,7 +7946,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                        "(menor que -1); nenhum render pedido")
             self.send_response(404)
             self.send_header("Content-Length", "1")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Anim-Reason", "invalid-index")
             self.end_headers(); self.wfile.write(b"0"); return
         data = _anim_cached(track_id, i)
         if (not data and _teste_a_track()
@@ -7878,31 +7991,68 @@ class HealthHandler(BaseHTTPRequestHandler):
             # do download segurava a fila por 4s em cada 404.
             self.send_response(404)
             self.send_header("Content-Length", "1")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Anim-Reason", "rendering-or-past")
             self.send_header("Retry-After", "1")
             self.end_headers(); self.wfile.write(b"0"); return
+        _etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+        if ((getattr(self, "headers", {}) or {}).get("If-None-Match") or "").strip() == _etag:
+            with _ANIM_LOCK:
+                _ANIM_STATS["not_modified_304"] += 1
+            self.send_response(304)
+            self.send_header("ETag", _etag)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            return
         _anim_stats_note(200, i, len(data))
         with _PERF_LOCK:
             _sk = (track_id, i)
             _prev_send = _PERF["sends"].get(_sk)
-            _dup = bool(_prev_send and
+            _fail = _PERF["board_failures"].get(_sk)
+            _retry = bool(_prev_send and _fail and
+                          _fail[0] > _prev_send and
+                          time.time() - _prev_send < 120)
+            _dup = bool(_prev_send and not _retry and
                         time.time() - _prev_send < 30)
             if _dup:
                 _PERF["duplicate_sends"] += 1
+            elif _retry:
+                _PERF["retry_sends"] += 1
+            _PERF["sends"].pop(_sk, None)
             _PERF["sends"][_sk] = time.time()
             if len(_PERF["sends"]) > 400:
                 _PERF["sends"].pop(next(iter(_PERF["sends"])))
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("ETag", _etag)
+            self.send_header("Accept-Ranges", "none")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError,
+                OSError) as exc:
+            # Truncado no servidor agora e visivel: antes
+            # frames_sent contava antes do write.
+            with _ANIM_LOCK:
+                _ANIM_STATS["write_errors"] += 1
+            self.close_connection = True
+            _log_event("quadro-truncado-servidor",
+                       f"verso {i} [{track_id}] {len(data)} bytes "
+                       f"write falhou {type(exc).__name__} | "
+                       f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
+            return
+        with _ANIM_LOCK:
+            _ANIM_STATS["sent_ok"] += 1
+            _ANIM_STATS["bytes_sent"] += len(data)
         _log_event("quadro-enviado",
                    f"verso {i} [{track_id}] {len(data)} bytes"
-                   f"{' DUPLICADO' if _dup else ''} | "
+                   f"{' DUPLICADO' if _dup else ''}"
+                   f"{' RETRY-LEGITIMO' if _retry else ''} | "
                    f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "public, max-age=3600")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        self.wfile.write(data)
 
     def _diag_cmd(self, parsed) -> None:
         params = urllib.parse.parse_qs(parsed.query)
@@ -7969,7 +8119,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             + html.escape(json.dumps(_spotify_auth_diag(),
                                      ensure_ascii=False, indent=1))
             + "</pre>"
-            "<h3>TESTE A v135 — telemetria da placa (copie e mande "
+            "<h3>TESTE A v136 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
             "horario cantado; negativo = antes. lead_ms e a "
@@ -8067,6 +8217,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(302)
         self.send_header("Location", url)
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def _spotify_callback(self, parsed) -> None:
@@ -8307,15 +8458,22 @@ class HealthHandler(BaseHTTPRequestHandler):
         track = play_track(play_id)
         if not track:
             log.warning("PLACA PEDIU AUDIO /play/%s mas o id expirou/nao existe", play_id)
+            _body = b"play id expirado; peca a musica de novo"
             self.send_response(404)
+            self.send_header("Content-Length", str(len(_body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b"play id expirado; peca a musica de novo")
+            self.wfile.write(_body)
+            self.close_connection = True
             return
         exe = ffmpeg_exe()
         if not exe:
             log.error("ffmpeg nao encontrado; instale imageio-ffmpeg")
             self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
+            self.close_connection = True
             return
         candidates = [track, *play_fallbacks(play_id)]
         log.info("PLACA PEDIU AUDIO /play/%s titulo=%s fonte=%s reservas=%s",
@@ -8344,7 +8502,10 @@ class HealthHandler(BaseHTTPRequestHandler):
                               "first_byte_ms": int((time.time() - t_start) * 1000)})
             try:
                 self.send_response(502)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
+                self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
@@ -8363,7 +8524,9 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "audio/ogg")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         sent = 0
         # v0.7.11: envio ritmado (~72 kbps = 1,8x o opus de 40k, com
         # rajada inicial de 128 KiB de buffer). Sem ritmo, o servico
