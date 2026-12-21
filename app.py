@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.160"
+VERSION = "0.9.161"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5253,6 +5253,7 @@ _PERF: dict[str, Any] = {
     # sem_quadro com detalhe, retry excedido, resumo de download
     # (prova de reuso de conexao e de 0 bytes por faixa).
     "anim_attempts": [], "falhas_correlacionadas": [],
+    "rtc_previous": None,
     "anim_send_counts": {},
     "display_stuck_current": None, "display_stuck_episodes": [],
     "display_stuck_events": [],
@@ -5601,6 +5602,17 @@ def _board_failure_note_locked(track_id, verse, kind, reason, epoch):
     return ent
 
 
+def _phase_send_status_resumo(events, reused):
+    vals=[]
+    for e in events:
+        d=e.get("_server_detail") or e
+        if d.get("conn_reused") is reused and isinstance(d.get("phase_send_to_status_ms"), (int,float)) and d["phase_send_to_status_ms"]>=0:
+            vals.append(d["phase_send_to_status_ms"])
+    return {"n":len(vals),"media_ms":(round(sum(vals)/len(vals),1) if vals else None),
+            "min_ms":(min(vals) if vals else None),"max_ms":(max(vals) if vals else None),
+            "ultimos_ms":vals[-10:]}
+
+
 def _failure_detail_from_event(ev) -> dict:
     # Whitelist estendida com clamp. Campo ausente = None
     # ("nao reportado"), nunca inventado; firmware antigo nao
@@ -5647,6 +5659,29 @@ def _failure_detail_from_event(ev) -> dict:
         "headers_ms": _clamp_int(ev.get("headers_ms"), -1, 600000),
         "body_ms": _clamp_int(ev.get("body_ms"), -1, 600000),
         "download_ms": _clamp_int(ev.get("download_ms"), -1, 600000),
+        "rssi_dbm": _clamp_int(ev.get("rssi_dbm"), -999, 0),
+        "rssi_available": _clamp_bool(ev.get("rssi_available")),
+        "headers_ms_semantics": _cap_str(ev.get("headers_ms_semantics"), 96),
+        "phase_tcp_ms": _clamp_int(ev.get("phase_tcp_ms"), -1, 600000),
+        "phase_tls_ms": _clamp_int(ev.get("phase_tls_ms"), -1, 600000),
+        "phase_tcp_tls_split": _cap_str(ev.get("phase_tcp_tls_split"), 96),
+        "phase_connect_combined_ms": _clamp_int(ev.get("phase_connect_combined_ms"), -1, 600000),
+        "phase_request_send_ms": _clamp_int(ev.get("phase_request_send_ms"), -1, 600000),
+        "phase_send_to_first_response_ms": _clamp_int(ev.get("phase_send_to_first_response_ms"), -1, 600000),
+        "phase_send_to_status_ms": _clamp_int(ev.get("phase_send_to_status_ms"), -1, 600000),
+        "phase_status_wait_ms": _clamp_int(ev.get("phase_status_wait_ms"), -1, 600000),
+        "phase_headers_to_first_body_ms": _clamp_int(ev.get("phase_headers_to_first_body_ms"), -1, 600000),
+        "cum_connect_end_ms": _clamp_int(ev.get("cum_connect_end_ms"), -1, 600000),
+        "cum_request_sent_ms": _clamp_int(ev.get("cum_request_sent_ms"), -1, 600000),
+        "cum_first_response_ms": _clamp_int(ev.get("cum_first_response_ms"), -1, 600000),
+        "cum_headers_received_ms": _clamp_int(ev.get("cum_headers_received_ms"), -1, 600000),
+        "ms_to_verse_start_at_tcp_end": _clamp_int(ev.get("ms_to_verse_start_at_tcp_end"), -999999, 3600000),
+        "ms_to_verse_start_at_tls_end": _clamp_int(ev.get("ms_to_verse_start_at_tls_end"), -999999, 3600000),
+        "ms_to_verse_start_at_request_sent": _clamp_int(ev.get("ms_to_verse_start_at_request_sent"), -999999, 3600000),
+        "ms_to_verse_start_at_status": _clamp_int(ev.get("ms_to_verse_start_at_status"), -999999, 3600000),
+        "ms_to_verse_start_at_body_start": _clamp_int(ev.get("ms_to_verse_start_at_body_start"), -999999, 3600000),
+        "ms_to_verse_start_at_body_end": _clamp_int(ev.get("ms_to_verse_start_at_body_end"), -999999, 3600000),
+        "zero_bytes_discard_reason": _cap_str(ev.get("zero_bytes_discard_reason"), 64),
         "board_conn_id": _cap_str(
             _ev_first(ev, "board_conn_id", "conn_id",
                       "board_connection_id"), 64),
@@ -5747,6 +5782,10 @@ def _correlate_failure_locked(detail: dict) -> None:
         detail["server_header_ms"] = matched.get("header_ms")
         detail["server_write_ms"] = matched.get("body_write_ms")
         detail["server_handler_ms"] = matched.get("handler_ms")
+        detail["server_epoch_chegada"] = matched.get("epoch_chegada")
+        detail["server_chegada_handler_ms"] = matched.get("chegada_handler_ms")
+        detail["server_handler_escrita_ms"] = matched.get("handler_escrita_ms")
+        detail["server_chegada_escrita_total_ms"] = matched.get("chegada_escrita_total_ms")
         detail["server_conn_id"] = matched.get("conn_id")
         detail["server_conn_req_seq"] = matched.get("conn_req_seq")
         detail["attempt_board_server"] = matched.get("attempt_board")
@@ -6068,6 +6107,8 @@ def _poll_status_note_locked(data: dict, via: str) -> None:
         "telemetry_stack_free": item.get("telemetry_stack_free"),
         "main_stack_free": item.get("main_stack_free"),
         "dl_stack_free": item.get("dl_stack_free"),
+        "rssi_dbm": item.get("rssi_dbm"),
+        "rssi_available": item.get("rssi_available"),
         "firmware": item.get("firmware")}, via)
 
 
@@ -7122,6 +7163,19 @@ def _telemetry_add(events) -> int:
             # a origem provavel do texto_antigo=1 na v132.
             # animacao_voltou = 1o verso exibido apos sem_quadro.
             with _PERF_LOCK:
+                if ev.get("kind") == "rtc_previous":
+                    _PERF["rtc_previous"] = {
+                        k: ev.get(k) for k in (
+                            "boot", "seq", "rtc_record_id", "boot_count",
+                            "reset_reason", "reset_reason_code",
+                            "prev_rtc_uptime_ms", "prev_rtc_heap_free",
+                            "prev_rtc_heap_largest", "prev_rtc_psram_free",
+                            "prev_rtc_current", "prev_rtc_drawn",
+                            "prev_rtc_queue", "prev_rtc_active",
+                            "prev_rtc_total_jobs", "prev_rtc_rssi_dbm",
+                            "prev_rtc_track", "prev_rtc_event",
+                            "rtc_survival", "panic_backtrace", "firmware")}
+                    _PERF["rtc_previous"]["at"] = ev.get("server_at")
                 # 0.9.159: boot dedupado por boot_id nos dois
                 # caminhos (sintetizado do heartbeat e kind=boot),
                 # com epoch e last_boot pinado fora do anel de 30.
@@ -7552,7 +7606,7 @@ def _telemetry_text() -> str:
             "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
-            "board_heartbeat", "poll_timeouts")}
+            "board_heartbeat", "poll_timeouts", "rtc_previous")}
         _trocas = list(_PERF["track_changes"])
         _voltou = list(_PERF["animacao_voltou"])
         _gaps = list(_PERF["poll_gaps"])
@@ -7568,7 +7622,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.160] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.161] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -7622,6 +7676,9 @@ def _telemetry_text() -> str:
         f"[falhas_correlacionadas] ultimas_10={list(_perf.get('falhas_correlacionadas') or [])[-10:]}",
         f"[desenho_parado] corrente={_perf.get('display_stuck_current')} | "
         f"episodios={list(_perf.get('display_stuck_episodes') or [])[-10:]}",
+        f"[rtc_previous] {_perf.get('rtc_previous')}",
+        f"[fases_pedido_status] nova={_phase_send_status_resumo(events, False)} "
+        f"reaproveitada={_phase_send_status_resumo(events, True)}",
         f"[download_resumo] {_perf.get('download_resumo')} | "
         f"por_faixa={_perf.get('download_resumo_por_faixa')} | "
         f"retry_excedido={_perf.get('retry_excedido')} | "
@@ -9115,7 +9172,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.160"
+    server_version = "Ivazildo/0.9.161"
     timeout = 15
 
     def _send_all(self, data: bytes) -> int:
@@ -9146,6 +9203,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         return written
 
     def handle_one_request(self):
+        # 0.9.161 medicao: chegada ao processo antes de parsear
+        # linha/headers e antes do handler. Nao muda resposta.
+        self._request_arrival_epoch = time.time()
+        self._request_arrival_perf = time.perf_counter()
         # Seq da requisicao nesta conexao do servidor (borda do
         # Render -> app). Nao e o reuso TLS da placa: esse vem
         # na telemetria (conn_reused/board_conn_id/seq).
@@ -9449,6 +9510,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "telemetry_stack_free": _pint("se", -1, 1048576),
                     "main_stack_free": _pint("sm", -1, 1048576),
                     "dl_stack_free": _pint("sd", -1, 1048576),
+                    "rssi_dbm": _pint("rs", -999, 0),
+                    "rssi_available": (_pint("rs", -999, 0) not in (None, -999)),
                     "firmware": ("TESTE A v" + str(_pint("fw", 0, 9999))
                                  if _pint("fw", 0, 9999) else None)},
                     "poll")
@@ -9590,8 +9653,12 @@ class HealthHandler(BaseHTTPRequestHandler):
                 _PERF.get("poll_status_last")
                 or _PERF.get("last_state") or {})
         _headers = getattr(self, "headers", {}) or {}
+        _arrival = getattr(self, "_request_arrival_epoch", None)
         st = {
-            "req_id": req_id, "epoch_inicio": _anim_t0,
+            "req_id": req_id, "epoch_chegada": _arrival,
+            "epoch_inicio": _anim_t0,
+            "chegada_handler_ms": (int((_anim_t0-_arrival)*1000)
+                                   if _arrival else None),
             "epoch_fim": None,
             "at": now_local().astimezone(TZ).strftime(
                 "%d/%m %H:%M:%S.%f")[:-3],
@@ -9629,6 +9696,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         finally:
             st["epoch_fim"] = time.time()
             st["handler_ms"] = int((st["epoch_fim"] - _anim_t0) * 1000)
+            st["handler_escrita_ms"] = st["handler_ms"]
+            st["chegada_escrita_total_ms"] = (
+                int((st["epoch_fim"]-st["epoch_chegada"])*1000)
+                if st.get("epoch_chegada") else None)
             st["close_connection_depois"] = bool(
                 getattr(self, "close_connection", False))
             with _PERF_LOCK:
