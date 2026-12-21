@@ -56,7 +56,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.157"
+VERSION = "0.9.158"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -3090,14 +3090,26 @@ def spotify_now_playing() -> dict[str, Any] | None:
 
 
 def _spotify_now_playing_locked() -> dict[str, Any] | None:
-    token = _spotify_access_token()
-    if not token:
-        return None
     now = time.time()
     cached = _SPOTIFY["state_cache"]
+    # 0.9.158: cache de estado ANTES do token e cache negativo da
+    # API. Antes: token vencido (refresh 5s) segurava o lock e
+    # todos os polls; API lenta/falhando nao atualizava state_at,
+    # cada poll enfileirado tentava de novo (3s cada) e a latencia
+    # passava de 12s mesmo antes da musica. Lead/cache 1,2s iguais.
     if cached is not None and now - float(_SPOTIFY["state_at"]) < SPOTIFY_STATE_CACHE_S:
         state = dict(cached)
+    elif now < float(_SPOTIFY.get("api_fail_until") or 0):
+        if cached is None:
+            return None
+        if now - float(_SPOTIFY["state_at"]) > 10:
+            _SPOTIFY["state_cache"] = None
+            return None
+        return _cached_state_extrapolated(cached, now)
     else:
+        token = _spotify_access_token()
+        if not token:
+            return None
         try:
             req = urllib.request.Request(
                 "https://api.spotify.com/v1/me/player/currently-playing"
@@ -3114,6 +3126,7 @@ def _spotify_now_playing_locked() -> dict[str, Any] | None:
                 _SPOTIFY["access_token"] = ""
                 _SPOTIFY["access_expires"] = 0.0
             _SPOTIFY["last_error"] = f"currently-playing HTTP {exc.code}"
+            _SPOTIFY["api_fail_until"] = time.time() + 2.5
             if cached is None:
                 return None
             # 0.9.125/0.9.141: API falhou mas ha estado conhecido:
@@ -3128,6 +3141,7 @@ def _spotify_now_playing_locked() -> dict[str, Any] | None:
             return _cached_state_extrapolated(cached, now)
         except Exception as exc:  # noqa: BLE001
             _SPOTIFY["last_error"] = f"currently-playing: {type(exc).__name__}"
+            _SPOTIFY["api_fail_until"] = time.time() + 2.5
             if cached is None:
                 return None
             if now - float(_SPOTIFY["state_at"]) > 10:
@@ -5218,6 +5232,7 @@ _PERF: dict[str, Any] = {
     "first_render_ms": None, "first_render_uptime_s": None,
     "sends": {}, "duplicate_sends": 0, "retry_sends": 0,
     "board_failures": {}, "bin_truncado": 0, "bin_missing": 0,
+    "bin_discarded": 0, "bin_discarded_razoes": {},
     "track_changes": [],
     "sem_quadro": 0, "fallback_antigo": 0,
     "fallback_legado": 0, "pedidos_indice_invalido": 0,
@@ -5257,6 +5272,50 @@ def _p95(vals):
 
 def _avg(vals):
     return round(sum(vals) / len(vals)) if vals else None
+
+
+# 0.9.158: contagem HTTP na ENTRADA (antes so no fim do _anim:
+# pedido morto no backlog/borda/parse/excecao era invisivel e
+# requests=44 x ok18+404 nao fechava). Equacao no /log:
+# anim_recebidas = ok_200 + not_found_404 + not_modified_304
+#                  + anim_excecoes + anim_em_voo
+_HTTP_STATS: dict[str, Any] = {
+    "total": 0, "por_rota_status": {}, "anim_recebidas": 0,
+    "anim_em_voo": 0, "anim_excecoes": 0, "poll_recebidas": 0,
+    "poll_em_voo": 0, "poll_excecoes": 0, "poll_lento": 0,
+    "poll_max_ms": 0, "telemetria_recebidas": 0,
+    "telemetria_invalidas": 0, "handle_errors": 0,
+    "log_hits": 0, "req_seq": 0}
+_HTTP_LOCK = threading.Lock()
+_HTTP_RING: list[dict[str, Any]] = []
+
+
+def _http_note(rota: str, status, ms=None, detalhe="") -> None:
+    with _HTTP_LOCK:
+        _HTTP_STATS["total"] += 1
+        k = f"{rota}:{status}"
+        _HTTP_STATS["por_rota_status"][k] = \
+            _HTTP_STATS["por_rota_status"].get(k, 0) + 1
+        _HTTP_RING.append({"at": fmt_dt(), "rota": rota,
+                           "status": status, "ms": ms,
+                           "detalhe": detalhe})
+        del _HTTP_RING[:-200]
+
+
+def _http_stats_snapshot() -> dict[str, Any]:
+    with _HTTP_LOCK:
+        snap = dict(_HTTP_STATS)
+        snap["por_rota_status"] = dict(_HTTP_STATS["por_rota_status"])
+        snap["ultimas"] = list(_HTTP_RING[-30:])
+    with _ANIM_LOCK:
+        snap["anim_stats"] = dict(_ANIM_STATS)
+    snap["equacao_anim"] = (
+        snap["anim_recebidas"]
+        - (snap["anim_stats"]["ok_200"]
+           + snap["anim_stats"]["not_found_404"]
+           + snap["anim_stats"]["not_modified_304"]
+           + snap["anim_excecoes"] + snap["anim_em_voo"]))
+    return snap
 
 
 _ANIM_STATS = {"requests": 0, "ok_200": 0, "not_found_404": 0,
@@ -5363,7 +5422,8 @@ def _log_event(kind: str, detail: str) -> None:
 def _anim_stats_note(status: int, index, nbytes=None) -> None:
     with _ANIM_LOCK:
         _ANIM_STATS["requests"] += 1
-        _ANIM_STATS["ok_200" if status == 200 else "not_found_404"] += 1
+        _ANIM_STATS[{200: "ok_200", 304: "not_modified_304"}.get(
+            status, "not_found_404")] += 1
         _ANIM_STATS["last_status"] = status
         _ANIM_STATS["last_index"] = index
         _ANIM_STATS["last_at"] = fmt_dt()
@@ -6144,6 +6204,8 @@ def _teste_a_render_bin_theme(lines, i, title, artist, fonts_dir, theme=None, ca
     if i == -1:
         _fr, idxs = intro_frames(title, artist, fonts_dir, theme, cancel=cancel)
         kin5 = encode_kin5(idxs, palette)
+        if cancel is not None and cancel():
+            raise InterruptedError("render cancelado entre encodes")
         kin4 = encode_kin3(idxs, palette, essential={0, 2, len(idxs) - 1},
                            core={0, len(idxs) - 1})
         return kin5 if len(kin5) <= len(kin4) and struct.unpack_from('<I', kin5, 12 + 1 + len(palette) * 3)[0] <= 190000 else kin4
@@ -6164,6 +6226,8 @@ def _teste_a_render_bin_theme(lines, i, title, artist, fonts_dir, theme=None, ca
     # 0.9.153: KIN5 (patch transposto) e o formato normal;
     # KIN4 so se sair menor neste verso (v132 le os dois).
     kin5 = encode_kin5(idxs, palette)
+    if cancel is not None and cancel():
+        raise InterruptedError("render cancelado entre encodes")
     kin4 = encode_kin3(idxs, palette, essential=essential, core=core)
     return kin5 if len(kin5) <= len(kin4) and struct.unpack_from('<I', kin5, 12 + 1 + len(palette) * 3)[0] <= 190000 else kin4
 
@@ -6256,6 +6320,37 @@ def _telemetry_add(events) -> int:
             # a origem provavel do texto_antigo=1 na v132.
             # animacao_voltou = 1o verso exibido apos sem_quadro.
             with _PERF_LOCK:
+                # 0.9.158: boot sintetizado de qualquer evento que
+                # carregue boot_count (heartbeat v137). O evento
+                # kind=boot do splash podia se perder e o /log
+                # ficava com boots_placa vazio mesmo com a placa
+                # viva. Dedupe por boot_id.
+                if (ev.get("kind") != "boot"
+                        and ev.get("boot_count") is not None
+                        and not any(b.get("boot_id") == ev.get("boot")
+                                    for b in _PERF["boot_events"])):
+                    _now_b = time.time()
+                    _prev_b = _PERF.get("last_board_boot_at")
+                    _PERF["boot_events"].append({
+                        "boot_id": ev.get("boot"),
+                        "firmware": ev.get("firmware"),
+                        "boot_count": ev.get("boot_count"),
+                        "reset_reason": ev.get("reset_reason"),
+                        "reset_reason_code": ev.get(
+                            "reset_reason_code"),
+                        "previous_uptime_ms": ev.get(
+                            "previous_uptime_ms"),
+                        "recovery_failures": ev.get(
+                            "recovery_failures"),
+                        "recovery_disabled": ev.get(
+                            "recovery_disabled"),
+                        "intervalo_desde_boot_anterior_s": (
+                            round(_now_b - _prev_b, 1)
+                            if _prev_b else None),
+                        "at": ev.get("server_at"),
+                        "via": ev.get("kind")})
+                    del _PERF["boot_events"][:-30]
+                    _PERF["last_board_boot_at"] = _now_b
                 if ev.get("kind") == "boot":
                     _now = time.time()
                     _prev = _PERF.get("last_board_boot_at")
@@ -6289,11 +6384,18 @@ def _telemetry_add(events) -> int:
                         "display_drawn_index",
                         "heap_internal_free",
                         "heap_internal_largest",
-                        "heap_psram_free", "stuck_ms")}
+                        "heap_psram_free", "stuck_ms",
+                        # 0.9.158: margens nao sao mais descartadas
+                        "poll_stack_free", "ticker_stack_free",
+                        "telemetry_stack_free", "main_stack_free",
+                        "dl_stack_free", "boot_count",
+                        "reset_reason", "reset_reason_code",
+                        "previous_uptime_ms")}
                     _hb["at"] = ev.get("server_at")
                     _hb["epoch"] = time.time()
                     if ev.get("kind") == "heartbeat":
                         _PERF["board_heartbeat"] = _hb
+                        _board_seen("heartbeat")
                     else:
                         _PERF["poll_timeouts"].append(_hb)
                         del _PERF["poll_timeouts"][:-20]
@@ -6340,7 +6442,19 @@ def _telemetry_add(events) -> int:
                         "telemetry_stack_free", "main_stack_free",
                         "heap_psram_free")}
                     _dl["at"] = ev.get("server_at")
-                    _PERF["download_status"] = _dl
+                    # 0.9.158: so download_status substitui o
+                    # status; outros download_* mesclam campos
+                    # nao-None (antes sobrescreviam com Nones e
+                    # schedule_cheio/margens sumiam do /log).
+                    if ev.get("kind") == "download_status":
+                        _PERF["download_status"] = _dl
+                    else:
+                        _cur = dict(_PERF.get("download_status")
+                                    or {})
+                        _cur.update({k: v for k, v in _dl.items()
+                                     if v is not None})
+                        _cur["ultimo_evento"] = ev.get("kind")
+                        _PERF["download_status"] = _cur
                     _PERF["download_events"].append(_dl)
                     del _PERF["download_events"][:-60]
                 elif ev.get("kind") in ("bin_truncado", "bin_missing",
@@ -6358,6 +6472,11 @@ def _telemetry_add(events) -> int:
                         _PERF["bin_truncado"] += 1
                     elif ev.get("kind") == "bin_missing":
                         _PERF["bin_missing"] += 1
+                    elif ev.get("kind") == "bin_discarded":
+                        _PERF["bin_discarded"] += 1
+                        _rz = str(ev.get("reason") or "?")
+                        _PERF["bin_discarded_razoes"][_rz] = \
+                            _PERF["bin_discarded_razoes"].get(_rz, 0) + 1
                 elif ev.get("kind") == "sem_quadro":
                     _PERF["sem_quadro"] += 1
                     if _PERF["aguardando_animacao_desde"] is None:
@@ -6412,7 +6531,8 @@ def _telemetry_text() -> str:
         _perf = {k: _PERF[k] for k in (
             "cache_hits", "cache_misses", "first_render_ms",
             "first_render_uptime_s", "duplicate_sends", "retry_sends",
-            "bin_truncado", "bin_missing",
+            "bin_truncado", "bin_missing", "bin_discarded",
+            "bin_discarded_razoes",
             "sem_quadro", "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
@@ -6432,7 +6552,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.157] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.158] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -6455,7 +6575,7 @@ def _telemetry_text() -> str:
         f"idades_placa_s={_board_ages_s()}",
         f"[resumo] sem_quadro={_perf['sem_quadro']} "
         f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v136: tem que ser 0) | "
+        f"(v137: tem que ser 0) | "
         f"fallback_legado={_perf['fallback_legado']} | "
         f"pedidos_indice_invalido="
         f"{_perf['pedidos_indice_invalido']} | "
@@ -6467,10 +6587,13 @@ def _telemetry_text() -> str:
         f"eventos={_perf.get('download_events')}",
         f"[heartbeat] ultimo={_perf.get('board_heartbeat')} | "
         f"poll_timeouts={_perf.get('poll_timeouts')}",
+        f"[http] {_http_stats_snapshot()}",
+        f"[resumo] bin_descartado_placa={_perf['bin_discarded']} "
+        f"razoes={_perf['bin_discarded_razoes']}",
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v136, toque uma musica "
+                "grave o firmware TESTE A v137, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -6902,8 +7025,8 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
 # fallback). Bonus atual+6..+8 cobre a fila ja enviada a placa, mas so
 # depois da janela de 5. /anim nunca renderiza inline (era o travamento:
 # handler renderizava por segundos e a placa desistia).
-_ANIM_AHEAD_VERSES = 16  # 0.9.157: horizonte atual+16 e ate 60s; musica inteira sufocava HTTP no Render free
-_ANIM_AHEAD_HORIZON_MS = 60000
+_ANIM_AHEAD_VERSES = 8  # 0.9.158: atual+8 (placa enfileira +6); +16 renderizava metade da musica competindo com poll/download na CPU do Render free
+_ANIM_AHEAD_HORIZON_MS = 30000
 _ANIM_AHEAD_EXTRA = 0
 # 0.9.142: 1 worker. No Render free (0,1 CPU) 2 workers de
 # render disputavam a mesma CPU e cada verso demorava ~o dobro
@@ -7013,6 +7136,13 @@ def _anim_ahead_worker() -> None:
                     item, None)
                 _fila_ms = (int((time.time() - _queued) * 1000)
                             if _queued else None)
+            # 0.9.158: futuro alem de +2 renderiza com ritmo
+            # (200ms de pausa fora do lock) p/ nao saturar a quota
+            # de CPU e famintar poll/download/telemetria. Atual,
+            # proximo, intro e urgente nunca esperam.
+            _foco = _ANIM_AHEAD_STATE.get("focus")
+            if (_foco and item[0] == _foco[0] and item[1] > _foco[1] + 2):
+                time.sleep(0.2)
             try:
                 _anim_render(item[0], item[1], fila_ms=_fila_ms)
             finally:
@@ -7731,8 +7861,46 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.157"
+    server_version = "Ivazildo/0.9.158"
     timeout = 15
+
+    def _send_all(self, data: bytes) -> bool:
+        """0.9.158: write conferido em loop. Antes o retorno era
+        ignorado e sent_ok contava ate write parcial (servidor ok,
+        placa truncado, write_errors=0)."""
+        view = memoryview(data)
+        while view:
+            n = self.wfile.write(view)
+            if not n:
+                raise ConnectionResetError("write retornou 0")
+            view = view[n:]
+        self.wfile.flush()
+        return True
+
+    def send_response(self, code, message=None):
+        self._last_status = code
+        super().send_response(code, message)
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass  # contagem vai no anel _HTTP_RING, nao no stderr
+
+    def handle_error(self, request, client_address):
+        with _HTTP_LOCK:
+            _HTTP_STATS["handle_errors"] += 1
+        _http_note("handle_error", None,
+                   detalhe=str(client_address))
+
+    def do_HEAD(self):  # noqa: N802
+        # 0.9.158: sem HEAD o 501 com corpo dessincronizava a
+        # conexao pooled da borda.
+        body = json.dumps({"service": APP_NAME,
+                           "version": VERSION}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        _http_note("HEAD", 200)
 
     def setup(self):
         super().setup()
@@ -7747,12 +7915,21 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/device/telemetry":
+            # 0.9.158: corpo nao lido envenenava o keep-alive
+            # (resto virava "linha de requisicao" -> 501 e o
+            # pedido seguinte sumia). Fecha a conexao.
+            self.close_connection = True
             self.send_response(404)
             self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
             self.end_headers()
+            _http_note("POST", 404, detalhe=parsed.path)
             return
         _board_seen("telemetry")
+        with _HTTP_LOCK:
+            _HTTP_STATS["telemetria_recebidas"] += 1
         raw = b""
+        _telem_ok = True
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             # 0.9.151: firmware v129 mandava POST chunked; o
             # servidor so lia Content-Length e a telemetria
@@ -7769,30 +7946,74 @@ class HealthHandler(BaseHTTPRequestHandler):
                     self.rfile.readline(64)
             except Exception:  # noqa: BLE001
                 log.exception("telemetria chunked invalida")
+                _telem_ok = False
+            finally:
+                # 0.9.158: restaura o timeout (chunked punha 5s e
+                # a proxima requisicao herdava).
+                try:
+                    self.connection.settimeout(15)
+                except Exception:  # noqa: BLE001
+                    pass
         else:
             try:
-                length = min(int(self.headers.get("Content-Length") or 0),
-                             262144)
+                length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                length = 0
-            raw = self.rfile.read(length) if length > 0 else b""
+                length = -1
+            if length < 0 or length > 262144:
+                _telem_ok = False
+                self.close_connection = True
+            else:
+                raw = self.rfile.read(length) if length > 0 else b""
+                if len(raw) != length:
+                    _telem_ok = False
         added = 0
-        try:
-            payload = json.loads(raw.decode("utf-8", "replace") or "{}")
-            added = _telemetry_add(payload.get("events"))
-        except Exception:  # noqa: BLE001 - telemetria nunca derruba
-            log.exception("telemetria invalida")
+        if _telem_ok:
+            try:
+                payload = json.loads(
+                    raw.decode("utf-8", "replace") or "{}")
+                if not isinstance(payload.get("events"), list):
+                    raise ValueError("events nao e lista")
+                added = _telemetry_add(payload.get("events"))
+            except Exception:  # noqa: BLE001
+                log.exception("telemetria invalida")
+                _telem_ok = False
+        if not _telem_ok:
+            # 0.9.158: invalido responde 400 e a placa MANTEM o
+            # lote (antes 200 sempre: lote truncado era apagado).
+            with _HTTP_LOCK:
+                _HTTP_STATS["telemetria_invalidas"] += 1
+            body = json.dumps({"ok": False, "added": 0,
+                               "version": VERSION}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self._send_all(body)
+            except OSError:
+                self.close_connection = True
+            _http_note("telemetry", 400)
+            return
         body = json.dumps({"ok": True, "added": added,
                            "version": VERSION}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self._send_all(body)
+        except OSError:
+            self.close_connection = True
+        _http_note("telemetry", 200)
 
     def do_GET(self):  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/log":
+            with _HTTP_LOCK:
+                _HTTP_STATS["log_hits"] += 1
             self._log_page()
             return
         if parsed.path == "/diag":
@@ -7830,15 +8051,74 @@ class HealthHandler(BaseHTTPRequestHandler):
                            "last_play": LAST_PLAY,
                            "queue_next": [t.label for t in PLAY_QUEUE["tracks"][:3]],
                            "anim_stats": dict(_ANIM_STATS),
+                           "http_stats": _http_stats_snapshot(),
+                           "boots_placa": list(_PERF["boot_events"]),
+                           "board_heartbeat": _PERF.get(
+                               "board_heartbeat"),
+                           "download_status": _PERF.get(
+                               "download_status"),
                            "spotify": spotify_status(),
                            "time": fmt_dt()}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self._send_all(body)
+        except OSError:
+            self.close_connection = True
+        _http_note("raiz", 200)
 
     def _device_next(self) -> None:
+        _t0 = time.time()
+        with _HTTP_LOCK:
+            _HTTP_STATS["poll_recebidas"] += 1
+            _HTTP_STATS["poll_em_voo"] += 1
+        try:
+            self._device_next_inner()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError,
+                OSError):
+            self.close_connection = True
+            with _HTTP_LOCK:
+                _HTTP_STATS["poll_excecoes"] += 1
+            _http_note("poll", getattr(self, "_last_status", None),
+                       ms=int((time.time() - _t0) * 1000),
+                       detalhe="write_erro")
+        except Exception:  # noqa: BLE001
+            # 0.9.158: excecao no quadro nao derruba a conexao sem
+            # resposta; placa segura o ultimo quadro com {}.
+            log.exception("poll falhou")
+            with _HTTP_LOCK:
+                _HTTP_STATS["poll_excecoes"] += 1
+            try:
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self._send_all(body)
+            except OSError:
+                self.close_connection = True
+            _http_note("poll", 200,
+                       ms=int((time.time() - _t0) * 1000),
+                       detalhe="excecao_quadro")
+        else:
+            _ms = int((time.time() - _t0) * 1000)
+            with _HTTP_LOCK:
+                _HTTP_STATS["poll_max_ms"] = max(
+                    _HTTP_STATS["poll_max_ms"], _ms)
+                if _ms > 2000:
+                    _HTTP_STATS["poll_lento"] += 1
+            _http_note("poll", getattr(self, "_last_status", 200),
+                       ms=_ms)
+        finally:
+            with _HTTP_LOCK:
+                _HTTP_STATS["poll_em_voo"] -= 1
+
+    def _device_next_inner(self) -> None:
         """Comando pendente para a placa (polling do firmware, consome 1x).
 
         ?finished=1 (fim natural, firmware v19): entrega a proxima da
@@ -7918,12 +8198,56 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "keep-alive")
         self.end_headers()
-        self.wfile.write(body)
+        self._send_all(body)
 
 
 
     def _anim(self, rest: str) -> None:
+        _t0 = time.time()
+        with _HTTP_LOCK:
+            _HTTP_STATS["anim_recebidas"] += 1
+            _HTTP_STATS["anim_em_voo"] += 1
+            _HTTP_STATS["req_seq"] += 1
+            _req_id = _HTTP_STATS["req_seq"]
+        try:
+            self._anim_inner(rest)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError,
+                OSError):
+            self.close_connection = True
+            with _HTTP_LOCK:
+                _HTTP_STATS["anim_excecoes"] += 1
+            _http_note("anim", getattr(self, "_last_status", None),
+                       ms=int((time.time() - _t0) * 1000),
+                       detalhe=f"req{_req_id} write_erro {rest}")
+        except Exception:  # noqa: BLE001
+            log.exception("anim falhou")
+            with _HTTP_LOCK:
+                _HTTP_STATS["anim_excecoes"] += 1
+            try:
+                _anim_stats_note(404, None)
+                self.send_response(404)
+                self.send_header("Content-Length", "1")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Anim-Reason", "server-error")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self._send_all(b"0")
+            except OSError:
+                self.close_connection = True
+            _http_note("anim", 404,
+                       ms=int((time.time() - _t0) * 1000),
+                       detalhe=f"req{_req_id} excecao {rest}")
+        else:
+            _http_note("anim", getattr(self, "_last_status", None),
+                       ms=int((time.time() - _t0) * 1000),
+                       detalhe=f"req{_req_id} {rest}")
+        finally:
+            with _HTTP_LOCK:
+                _HTTP_STATS["anim_em_voo"] -= 1
+
+    def _anim_inner(self, rest: str) -> None:
         _board_seen("anim")
         _anim_t0 = time.time()
         # 0.9.45: quadros kin_render do servidor (KIN1 160x120, placa amplia
@@ -7934,7 +8258,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             i = int(file_q.removesuffix(".bin"))
         except Exception:  # noqa: BLE001
             _anim_stats_note(404, None)
-            self.send_response(404); self.send_header("Content-Length","1"); self.send_header("Cache-Control","no-store"); self.send_header("X-Anim-Reason","bad-path"); self.end_headers(); self.wfile.write(b"0"); return
+            self.send_response(404); self.send_header("Content-Length","1"); self.send_header("Cache-Control","no-store"); self.send_header("X-Anim-Reason","bad-path"); self.send_header("Connection","keep-alive"); self.end_headers(); self._send_all(b"0"); return
         if i < -1:
             # Pedido invalido (v132 logou -2): 404 rapido, sem
             # acordar setup/worker e sem deslocar o foco.
@@ -7948,7 +8272,8 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "1")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Anim-Reason", "invalid-index")
-            self.end_headers(); self.wfile.write(b"0"); return
+            self.send_header("Connection", "keep-alive")
+            self.end_headers(); self._send_all(b"0"); return
         data = _anim_cached(track_id, i)
         if (not data and _teste_a_track()
                 and track_id == _SPOTIFY.get("lyrics_track_id")
@@ -7994,15 +8319,20 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Anim-Reason", "rendering-or-past")
             self.send_header("Retry-After", "1")
-            self.end_headers(); self.wfile.write(b"0"); return
+            self.send_header("Connection", "keep-alive")
+            self.end_headers(); self._send_all(b"0"); return
         _etag = '"' + hashlib.sha256(data).hexdigest() + '"'
-        if ((getattr(self, "headers", {}) or {}).get("If-None-Match") or "").strip() == _etag:
-            with _ANIM_LOCK:
-                _ANIM_STATS["not_modified_304"] += 1
+        _inm = ((getattr(self, "headers", {}) or {})
+                .get("If-None-Match") or "").strip()
+        if _inm and (_inm == "*" or _etag in [
+                t.strip().removeprefix("W/") for t in _inm.split(",")]):
+            # 0.9.158: 304 conta em requests e sai SEM
+            # Content-Length: 0 (RFC: se presente, e o do 200).
+            _anim_stats_note(304, i, len(data))
             self.send_response(304)
             self.send_header("ETag", _etag)
-            self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Connection", "keep-alive")
             self.end_headers()
             return
         _anim_stats_note(200, i, len(data))
@@ -8030,9 +8360,9 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, max-age=3600")
             self.send_header("ETag", _etag)
             self.send_header("Accept-Ranges", "none")
+            self.send_header("Connection", "keep-alive")
             self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
+            self._send_all(data)
         except (BrokenPipeError, ConnectionResetError, TimeoutError,
                 OSError) as exc:
             # Truncado no servidor agora e visivel: antes
@@ -8119,7 +8449,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             + html.escape(json.dumps(_spotify_auth_diag(),
                                      ensure_ascii=False, indent=1))
             + "</pre>"
-            "<h3>TESTE A v136 — telemetria da placa (copie e mande "
+            "<h3>TESTE A v137 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
             "horario cantado; negativo = antes. lead_ms e a "
@@ -8569,13 +8899,17 @@ class HealthHandler(BaseHTTPRequestHandler):
                 proc.kill()
             err_file.close()
 
-    def log_message(self, *args):  # silencia access log
-        pass
+class _HealthServer(ThreadingHTTPServer):
+    # 0.9.158: backlog default era 5; rajada de conexoes novas
+    # (poll+download+telemetria+borda) era recusada no kernel
+    # antes de qualquer handler/contador.
+    request_queue_size = 128
+    daemon_threads = True
 
 
 def start_health_server() -> None:
     port = int(os.getenv("PORT", "10000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server = _HealthServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("health HTTP em 0.0.0.0:%s", port)
 
