@@ -40,7 +40,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
-import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -56,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.153"
+VERSION = "0.9.151"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5208,51 +5207,6 @@ _KIN_ERROR = None  # 0.9.89: ultimo erro kin (traceback) p/ diagnostico
 # 0.9.91 diagnostica: pedidos /anim da placa e renders, na raiz.
 # Se a placa so muda de cor: requests=0 -> ela nem pediu o .bin;
 # 404 repetido -> render atrasado; 200 e sem letra -> desenho.
-# 0.9.153 metricas por verso p/ o bloco copiavel do /log:
-# tamanho, geracao (render_ms), fila (fila_ms), download
-# (telemetria da placa), cache hit/miss, envios duplicados,
-# sem_quadro (nunca texto antigo), trocas e reentrada da
-# animacao. Sem segredo nenhum.
-_PERF: dict[str, Any] = {
-    "renders": [], "cache_hits": 0, "cache_misses": 0,
-    "first_render_ms": None, "first_render_uptime_s": None,
-    "sends": {}, "duplicate_sends": 0, "track_changes": [],
-    "sem_quadro": 0, "fallback_antigo": 0,
-    "animacao_voltou": [], "poll_gaps": [],
-    "aguardando_animacao_desde": None}
-_PERF_LOCK = threading.Lock()
-
-
-def _perf_note_render(track_id, i, render_ms, fila_ms, nbytes,
-                      cache_hit):
-    with _PERF_LOCK:
-        if cache_hit:
-            _PERF["cache_hits"] += 1
-        else:
-            _PERF["cache_misses"] += 1
-            if _PERF["first_render_ms"] is None:
-                _PERF["first_render_ms"] = render_ms
-                _PERF["first_render_uptime_s"] = round(
-                    time.time() - _PROCESS_STARTED_AT, 1)
-        _PERF["renders"].append({
-            "track_id": track_id, "verse": i,
-            "render_ms": render_ms, "fila_ms": fila_ms,
-            "bytes": nbytes, "cache_hit": bool(cache_hit),
-            "at": fmt_dt()})
-        del _PERF["renders"][:-300]
-
-
-def _p95(vals):
-    if not vals:
-        return None
-    v = sorted(vals)
-    return v[min(len(v) - 1, int(round(0.95 * (len(v) - 1))))]
-
-
-def _avg(vals):
-    return round(sum(vals) / len(vals)) if vals else None
-
-
 _ANIM_STATS = {"requests": 0, "ok_200": 0, "not_found_404": 0,
                "last_status": None, "last_index": None, "last_at": None,
                "last_bytes": None, "renders": 0, "render_errors": 0,
@@ -5290,20 +5244,6 @@ _BOARD_LAST_ANIM_AT = 0.0
 def _board_seen(kind: str = "poll") -> None:
     global _BOARD_LAST_SEEN_AT, _BOARD_LAST_POLL_AT, _BOARD_LAST_ANIM_AT
     now = time.time()
-    if kind != "anim" and _BOARD_LAST_POLL_AT:
-        gap = now - _BOARD_LAST_POLL_AT
-        if gap > 30:
-            # 0.9.153: poll voltou = letra destravou; animacao
-            # so "voltou" quando um bin for exibido (telemetria).
-            with _PERF_LOCK:
-                _PERF["poll_gaps"].append(
-                    {"gap_s": round(gap, 1), "at": fmt_dt()})
-                del _PERF["poll_gaps"][:-20]
-                if _PERF["aguardando_animacao_desde"] is None:
-                    _PERF["aguardando_animacao_desde"] = now
-            _log_event("poll-retomou",
-                       f"placa sem poll por {gap:.0f}s; letra "
-                       "destravou, aguardando animacao voltar")
     _BOARD_LAST_SEEN_AT = now
     if kind == "anim":
         _BOARD_LAST_ANIM_AT = now
@@ -5359,7 +5299,7 @@ try:
         # (fontes ja extraidas acima; rollback ESTILO_PALAVRA=0 +
         # reinicio volta a carregar e a folha congelada e a mesma).
         _KIN = None
-        log.info("0.9.153 estilo uma-palavra KIN5/SS1: kin_render antigo nao carregado (memoria/CPU)")
+        log.info("0.9.151 estilo uma-palavra: kin_render antigo nao carregado (memoria/CPU)")
     else:
         _kin_src = _kin_dir / "kin_render.py"
         _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
@@ -5413,12 +5353,7 @@ def _teste_a_track(title: str = "", artist: str = "") -> bool:
 
 W, H = 320, 240
 FPS = 10
-# 0.9.152: SS=1. SS=2 (640x480 + Lanczos por quadro) era o
-# maior custo de render e, medido nas palavras reais, o quadro
-# 320x240 sai visualmente igual (mesma Anton alta, cores e
-# estrelinha); render local caiu ~3-4x. Folha congelada e do
-# kin_render antigo (rollback), nao deste renderizador.
-SS = 1
+SS = 2
 
 
 def _snap565(c):
@@ -5685,7 +5620,7 @@ def _draw_tall_text(img, center, text, font, fill):
 
 
 def _frame(fonts_dir, word, scale, invert, theme, palette,
-           weak=False, star_angle=0, sub_text="", draw_star=True):
+           weak=False, star_angle=0, sub_text=""):
     light, accent = theme["light"], theme["accent"]
     bg, fg = (light, BLACK) if invert else (BLACK, light)
     img = _A_Image.new("RGB", (W * SS, H * SS), bg)
@@ -5701,8 +5636,7 @@ def _frame(fonts_dir, word, scale, invert, theme, palette,
     if sub_text:
         f, _px = _fit(d, sub_text, fonts_dir, 280 * SS, 30 * SS)
         _draw_tall_text(img, (160 * SS, 178 * SS), sub_text, f, fg)
-    if draw_star:
-        _star(d, 160 * SS, 223 * SS, 6 * SS, star_angle, fg)
+    _star(d, 160 * SS, 223 * SS, 6 * SS, star_angle, fg)
     img = img.resize((W, H), _A_Image.LANCZOS)
     idx = _quantize(img, palette)
     # 0.9.151: quem renderiza bin so precisa dos indices; montar
@@ -5758,42 +5692,22 @@ def verse_timeline(text, duration_ms):
 
 
 _FRAME_CACHE: dict = {}
-_STAR_PATCH_CACHE: dict = {}
-# Retangulo da estrelinha (centro 160,223, raio 6 + antialias).
-# A palavra/subtitulo nunca chegam aqui (centro 112/178), entao o
-# patch de um quadro vazio colado sobre a base sem estrela e
-# pixel a pixel igual ao quadro desenhado inteiro -- mas os
-# quadros de espera (hold), que so mudam o angulo, nao pagam
-# render/resize/quantize de tela cheia de novo.
-_STAR_BOX = (144, 208, 176, 240)
 
 
 def _cached_frame(fonts_dir, word, scale, invert, theme, palette,
                   weak=False, star_angle=0, sub_text=""):
     key = (str(fonts_dir), word, round(scale, 2), invert, weak,
-           sub_text, theme["light"], theme["accent"])
-    base = _FRAME_CACHE.get(key)
-    if base is None:
-        _img, base = _frame(fonts_dir, word, scale, invert, theme,
-                            palette, weak=weak, sub_text=sub_text,
-                            draw_star=False)
-        if len(_FRAME_CACHE) >= 256:
+           star_angle, sub_text, theme["light"], theme["accent"])
+    hit = _FRAME_CACHE.get(key)
+    if hit is None:
+        _img, idx = _frame(fonts_dir, word, scale, invert, theme,
+                           palette, weak=weak,
+                           star_angle=star_angle, sub_text=sub_text)
+        if len(_FRAME_CACHE) >= 160:
             _FRAME_CACHE.pop(next(iter(_FRAME_CACHE)))
-        _FRAME_CACHE[key] = base
-    pkey = (star_angle, invert, theme["light"], theme["accent"])
-    patch = _STAR_PATCH_CACHE.get(pkey)
-    if patch is None:
-        _img, empty = _frame(fonts_dir, "", 1.0, invert, theme,
-                             palette, star_angle=star_angle)
-        x1, y1, x2, y2 = _STAR_BOX
-        patch = empty[y1:y2, x1:x2].copy()
-        if len(_STAR_PATCH_CACHE) >= 64:
-            _STAR_PATCH_CACHE.pop(next(iter(_STAR_PATCH_CACHE)))
-        _STAR_PATCH_CACHE[pkey] = patch
-    idx = base.copy()
-    x1, y1, x2, y2 = _STAR_BOX
-    idx[y1:y2, x1:x2] = patch
-    return None, idx
+        _FRAME_CACHE[key] = idx
+        hit = idx
+    return None, hit
 
 
 def verse_frames(text, duration_ms, fonts_dir, theme=None,
@@ -5851,15 +5765,12 @@ def _packbits(b):
     change[1:] = a[1:] != a[:-1]
     starts = _A_np.flatnonzero(change)
     ends = _A_np.append(starts[1:], len(a))
-    runs = ends - starts
-    # 0.9.152: filtra as corridas >=3 com numpy antes do loop;
-    # a segmentacao/saida e identica, o loop em Python cai ~1/3.
-    starts = starts[runs >= 3]
-    ends = ends[runs >= 3]
     out = bytearray()
     pos = 0
     for st, en in zip(starts.tolist(), ends.tolist()):
         run = en - st
+        if run < 3:
+            continue
         lit = b[pos:st]
         for j in range(0, len(lit), 128):
             chunk = lit[j:j + 128]
@@ -5909,11 +5820,10 @@ def encode_kin3(idxs, palette, fps=FPS, essential=None, core=None):
                                 for c in outs)
 
     data = build(keep)
-    # Teto do bin DESCOMPRIMIDO que a placa guarda (v131: 192KB).
-    # Descarta so quadros de espera/growth redundante, nunca a
-    # 1a aparicao de uma palavra nem o final.
+    # Teto seguro do player: descarta so quadros de espera/growth
+    # redundante, nunca a 1a aparição de uma palavra nem o final.
     for protected in (essential or set(), core or set()):
-        while len(data) > 196608:
+        while len(data) > 122880:
             droppable = [k for k in keep if k not in protected]
             if not droppable:
                 break
@@ -5921,190 +5831,9 @@ def encode_kin3(idxs, palette, fps=FPS, essential=None, core=None):
                 else set(droppable)
             keep = [k for k in keep if k not in drop]
             data = build(keep)
-        if len(data) <= 196608:
+        if len(data) <= 122880:
             break
-    # 0.9.152 KIN4: o KIN3 inteiro em zlib. Medido em Liverpool/
-    # Alianca reais: bin medio 90,8/82,4KB -> 16,6/13,1KB (5-6x),
-    # pixels identicos; era o download de 1-2,5s/verso que fazia
-    # a animacao sumir e voltar ao fallback. Cabecalho KIN4 =
-    # mesmo layout do KIN3 + flags bit3 (zlib) + unpacked_len u32
-    # depois da paleta; payload = zlib(KIN3 completo). Firmware
-    # v131 infla (tinfl do esp_rom) e toca o KIN3 de sempre.
-    # Rollback ESTILO_PALAVRA=0 nao passa por aqui (kin antigo).
-    head = (b"KIN4" + struct.pack(
-        "<BHHHBB", data[4], W, H,
-        struct.unpack_from("<H", data, 9)[0], 1 | 4 | 8,
-        len(palette))
-        + b"".join(bytes(c) for c in palette)
-        + struct.pack("<I", len(data)))
-    return head + zlib.compress(data, 6)
-
-def _kin5_stream(idxs):
-    """0.9.153 KIN5: mesmos pixels/quadros do KIN4, bin menor.
-
-    Medido em Liverpool/Alianca reais (todos os versos): KIN4
-    medio 18,1/13,8KB; KIN5 medio ~8,9/6,5KB (meta do Joao:
-    <10KB/verso sem tirar palavra, estrelinha nem fps).
-    Como: quadros unicos consecutivos (holds repetidos viram
-    contagem), recorte bbox do que mudou vs quadro anterior,
-    preditor por pixel (esquerda/cima/anterior = categoria
-    0/1/2, senao literal 3), categorias 2 bits e literais
-    nibble em planos separados, tudo transposto (coluna a
-    coluna: a Anton e vertical, o zlib acha corridas longas)
-    e zlib nivel 9. Decodificacao na placa (v132) reconstrói
-    os indices exatos; teste local prova pixel a pixel.
-    Stream: bg u8 | nuniq u16 | counts u8[] | meta[] |
-    categorias[] | literais[]. meta: x0 u16 y0 u8 w u16 h u8
-    (w=0 = quadro igual ao anterior)."""
-    frames = []
-    counts = []
-    prev = None
-    for idx in idxs:
-        a = _A_np.asarray(idx, dtype=_A_np.uint8)
-        if prev is not None and _A_np.array_equal(a, prev):
-            counts[-1] += 1
-        else:
-            frames.append(a)
-            counts.append(1)
-        prev = a
-    while len(frames) > 1 and _A_np.array_equal(frames[-1], frames[-2]):
-        frames.pop()
-        counts[-2] += counts[-1]
-        counts.pop()
-    bg = int(_A_np.bincount(frames[0].ravel(),
-                            minlength=16).argmax())
-    meta = []
-    cats = []
-    lits = []
-    prev = None
-    for a in frames:
-        if prev is None:
-            base = _A_np.full_like(a, bg)
-            mask = a != bg
-        else:
-            base = prev
-            mask = a != prev
-        if not mask.any():
-            meta.append(struct.pack("<HBHB", 0, 0, 0, 0))
-            prev = a
-            continue
-        ys, xs = _A_np.where(mask)
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
-        x0, x1 = int(xs.min()), int(xs.max()) + 1
-        patch = a[y0:y1, x0:x1]
-        bp = base[y0:y1, x0:x1]
-        left = _A_np.zeros_like(patch)
-        left[:, 1:] = patch[:, :-1]
-        left[:, 0] = bp[:, 0]
-        up = _A_np.zeros_like(patch)
-        up[1:] = patch[:-1]
-        up[0] = bp[0]
-        cat = _A_np.full(patch.shape, 3, dtype=_A_np.uint8)
-        for ci, pred in enumerate((left, up, bp)):
-            m = (patch == pred) & (cat == 3)
-            cat[m] = ci
-        meta.append(struct.pack("<HBHB", x0, y0, x1 - x0, y1 - y0))
-        ct = cat.T
-        flat = ct.ravel()
-        pad = (-len(flat)) % 4
-        if pad:
-            flat = _A_np.pad(flat, (0, pad))
-        cats.append(((flat[0::4] << 6) | (flat[1::4] << 4)
-                     | (flat[2::4] << 2) | flat[3::4])
-                    .astype(_A_np.uint8).tobytes())
-        lit = patch.T[ct == 3]
-        if len(lit) % 2:
-            lit = _A_np.append(lit, 0)
-        if len(lit):
-            lits.append(((lit[0::2] << 4) | lit[1::2])
-                        .astype(_A_np.uint8).tobytes())
-        prev = a
-    stream = (bytes([bg]) + struct.pack("<H", len(frames))
-              + bytes(min(c, 255) for c in counts)
-              + b"".join(meta) + b"".join(cats) + b"".join(lits))
-    return stream, sum(counts)
-
-
-def encode_kin5(idxs, palette, fps=FPS):
-    stream, n = _kin5_stream(idxs)
-    head = (b"KIN5" + struct.pack(
-        "<BHHHBB", fps, W, H, n, 1 | 4 | 8 | 16, len(palette))
-        + b"".join(bytes(c) for c in palette)
-        + struct.pack("<I", len(stream)))
-    return head + zlib.compress(stream, 9)
-
-
-def _kin5_decode_stream(stream, w=W, h=H):
-    """Decodificador de referencia (teste local/host): devolve a
-    lista de quadros de indices exata. A placa (v132) faz o
-    mesmo em C++ (kin_player.h)."""
-    if len(stream) < 3:
-        raise ValueError("stream curto")
-    bg = stream[0]
-    nuniq = struct.unpack_from("<H", stream, 1)[0]
-    pos = 3
-    counts = list(stream[pos:pos + nuniq])
-    pos += nuniq
-    metas = []
-    for _ in range(nuniq):
-        x0, y0, pw, ph = struct.unpack_from("<HBHB", stream, pos)
-        pos += 6
-        metas.append((x0, y0, pw, ph))
-    cat_sizes = [(pw * ph + 3) // 4 if pw else 0
-                 for (_x, _y, pw, ph) in metas]
-    cat_blobs = []
-    for sz in cat_sizes:
-        cat_blobs.append(stream[pos:pos + sz])
-        pos += sz
-    lit_blob = stream[pos:]
-    lit_pos = 0
-    lit_nib = None
-
-    def next_lit():
-        nonlocal lit_pos, lit_nib
-        if lit_nib is None:
-            byte = lit_blob[lit_pos]
-            lit_pos += 1
-            lit_nib = byte & 0x0F
-            return byte >> 4
-        v = lit_nib
-        lit_nib = None
-        return v
-
-    frames = []
-    prev = _A_np.full((h, w), bg, dtype=_A_np.uint8)
-    for (x0, y0, pw, ph), blob, count in zip(metas, cat_blobs,
-                                            counts):
-        cur = prev.copy()
-        lit_nib = None  # literais alinhados por patch (pad nibble)
-        if pw:
-            raw = _A_np.frombuffer(blob, dtype=_A_np.uint8)
-            flat = _A_np.empty(len(raw) * 4, dtype=_A_np.uint8)
-            flat[0::4] = raw >> 6
-            flat[1::4] = (raw >> 4) & 3
-            flat[2::4] = (raw >> 2) & 3
-            flat[3::4] = raw & 3
-            cat = flat[:pw * ph].reshape(pw, ph).T  # volta (h,w)
-            patch = _A_np.zeros((ph, pw), dtype=_A_np.uint8)
-            bp = prev[y0:y0 + ph, x0:x0 + pw]
-            for dx in range(pw):
-                for dy in range(ph):
-                    c = int(cat[dy, dx])
-                    if c == 0:
-                        patch[dy, dx] = (patch[dy, dx - 1] if dx
-                                         else bp[dy, 0])
-                    elif c == 1:
-                        patch[dy, dx] = (patch[dy - 1, dx] if dy
-                                         else bp[0, dx])
-                    elif c == 2:
-                        patch[dy, dx] = bp[dy, dx]
-                    else:
-                        patch[dy, dx] = next_lit()
-            cur[y0:y0 + ph, x0:x0 + pw] = patch
-        frames.extend([cur] * count)
-        prev = cur
-    return frames
-
+    return data
 
 
 def _teste_a_render_bin_theme(lines, i, title, artist, fonts_dir, theme=None, cancel=None):
@@ -6112,10 +5841,8 @@ def _teste_a_render_bin_theme(lines, i, title, artist, fonts_dir, theme=None, ca
     palette = _palette(theme)
     if i == -1:
         _fr, idxs = intro_frames(title, artist, fonts_dir, theme, cancel=cancel)
-        kin5 = encode_kin5(idxs, palette)
-        kin4 = encode_kin3(idxs, palette, essential={0, 2, len(idxs) - 1},
+        return encode_kin3(idxs, palette, essential={0, 2, len(idxs) - 1},
                            core={0, len(idxs) - 1})
-        return kin5 if len(kin5) <= len(kin4) and struct.unpack_from('<I', kin5, 12 + 1 + len(palette) * 3)[0] <= 190000 else kin4
     start = int(lines[i][0])
     end = int(lines[i + 1][0]) if i + 1 < len(lines) else start + 3000
     _fr, idxs, _st = verse_frames(str(lines[i][1]), end - start,
@@ -6130,23 +5857,21 @@ def _teste_a_render_bin_theme(lines, i, title, artist, fonts_dir, theme=None, ca
         if st["invert"]:
             essential.add(k)
     essential.add(len(idxs) - 1); core.add(len(idxs) - 1)
-    # 0.9.153: KIN5 (patch transposto) e o formato normal;
-    # KIN4 so se sair menor neste verso (v132 le os dois).
-    kin5 = encode_kin5(idxs, palette)
-    kin4 = encode_kin3(idxs, palette, essential=essential, core=core)
-    return kin5 if len(kin5) <= len(kin4) and struct.unpack_from('<I', kin5, 12 + 1 + len(palette) * 3)[0] <= 190000 else kin4
+    return encode_kin3(idxs, palette, essential=essential, core=core)
 
 
 def _teste_a_frame_count_new(lines, i):
     if i == -1:
-        return 20  # 0.9.153 KIN5 guarda holds (contagem)
+        return 19  # ultimo quadro duplicado e aparado no encode
     start = int(lines[i][0])
     end = int(lines[i + 1][0]) if i + 1 < len(lines) else start + 3000
     states = verse_timeline(str(lines[i][1]), end - start)
     keys = [(s.get("display") or s["word"], round(s["scale"], 2), s["invert"],
              s["weak"], (k // 4) * 15 % 360)
             for k, s in enumerate(states)]
-    return len(keys)  # 0.9.153: holds contam (KIN5 counts)
+    while len(keys) > 1 and keys[-1] == keys[-2]:
+        keys.pop()
+    return len(keys)
 
 
 def _teste_a_theme_for(track_id, lines, title, artist, genres=None,
@@ -6216,30 +5941,6 @@ def _telemetry_add(events) -> int:
             ev["server_version"] = VERSION
             _TELEMETRY.append(ev)
             added += 1
-            # 0.9.153 contadores/reentrada (sem texto antigo):
-            # sem_quadro = segurou ultimo quadro bom/tela limpa;
-            # fallback = firmware antigo mostrando texto (nunca
-            # na v132); animacao_voltou = 1o verso exibido apos
-            # sem_quadro/poll parado (letra destravou != voltou).
-            with _PERF_LOCK:
-                if ev.get("kind") == "sem_quadro":
-                    _PERF["sem_quadro"] += 1
-                    if _PERF["aguardando_animacao_desde"] is None:
-                        _PERF["aguardando_animacao_desde"] = time.time()
-                elif ev.get("kind") == "fallback":
-                    _PERF["fallback_antigo"] += 1
-                elif ev.get("kind") in ("verse_summary",
-                                        "animacao_voltou"):
-                    desde = _PERF["aguardando_animacao_desde"]
-                    if desde is not None:
-                        _PERF["animacao_voltou"].append({
-                            "track_id": ev.get("track_id"),
-                            "verse": ev.get("verse"),
-                            "recuperacao_ms": int(
-                                (time.time() - desde) * 1000),
-                            "at": fmt_dt()})
-                        del _PERF["animacao_voltou"][:-20]
-                        _PERF["aguardando_animacao_desde"] = None
         del _TELEMETRY[:-600]
         if len(_TELEMETRY_SEEN) > 4000:
             _TELEMETRY_SEEN.clear()
@@ -6265,53 +5966,9 @@ def _telemetry_text() -> str:
     """
     with _TELEMETRY_LOCK:
         events = list(_TELEMETRY)
-    # 0.9.153 resumo copiavel (media/p95/max) no topo do bloco.
-    with _PERF_LOCK:
-        _renders = list(_PERF["renders"])
-        _perf = {k: _PERF[k] for k in (
-            "cache_hits", "cache_misses", "first_render_ms",
-            "first_render_uptime_s", "duplicate_sends",
-            "sem_quadro", "fallback_antigo")}
-        _trocas = list(_PERF["track_changes"])
-        _voltou = list(_PERF["animacao_voltou"])
-        _gaps = list(_PERF["poll_gaps"])
-    _dl = [e["download_ms"] for e in events
-           if e.get("kind") == "bin_received"
-           and isinstance(e.get("download_ms"), (int, float))]
-    _sz = [e["bin_bytes"] for e in events
-           if e.get("kind") == "bin_received"
-           and isinstance(e.get("bin_bytes"), (int, float))]
-    _rm = [r["render_ms"] for r in _renders if not r["cache_hit"]]
-    _fm = [r["fila_ms"] for r in _renders
-           if isinstance(r.get("fila_ms"), (int, float))]
-    _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
-                 if _BOARD_LAST_POLL_AT else None)
-    resumo = [
-        f"[resumo 0.9.153] boot_id={_PROCESS_BOOT_ID} "
-        f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
-        f"primeiro_render_ms={_perf['first_render_ms']} "
-        f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
-        "do Render nao da p/ separar cold start de CPU)",
-        f"[resumo] bin_bytes media={_avg(_sz)} p95={_p95(_sz)} "
-        f"max={max(_sz) if _sz else None} n={len(_sz)} | "
-        f"geracao_ms media={_avg(_rm)} p95={_p95(_rm)} "
-        f"max={max(_rm) if _rm else None} n={len(_rm)} | "
-        f"fila_ms media={_avg(_fm)} p95={_p95(_fm)}",
-        f"[resumo] download_ms media={_avg(_dl)} p95={_p95(_dl)} "
-        f"max={max(_dl) if _dl else None} n={len(_dl)} | "
-        f"cache hit={_perf['cache_hits']} "
-        f"miss={_perf['cache_misses']} | "
-        f"envios_duplicados={_perf['duplicate_sends']}",
-        f"[resumo] sem_quadro={_perf['sem_quadro']} "
-        f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v132: tem que ser 0) | ultimo_poll_ha_s={_poll_age} | "
-        f"trocas={_trocas} | poll_parado={_gaps} | "
-        f"animacao_voltou={_voltou}",
-    ]
     if not events:
-        return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v132, toque uma musica "
-                "do comeco e recarregue /log)")
+        return ("(sem telemetria ainda: grave o firmware TESTE A "
+                "v130, toque uma musica do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
     bins = {}
@@ -6363,9 +6020,6 @@ def _telemetry_text() -> str:
                 f"receber_ate_flush_ms={recv_flush} "
                 f"motivo={ev.get('reason') or '-'}")
         elif kind in ("bin_missing", "bin_discarded", "fallback",
-                      "sem_quadro", "animacao_voltou",
-                      "poll_watchdog", "download_watchdog",
-                      "download_timeout", "recovery",
                       "verse_dropped"):
             out.append(
                 f"[{ev['server_at']}] {kind} verso {ev.get('verse')} "
@@ -6373,7 +6027,7 @@ def _telemetry_text() -> str:
                 f"motivo={ev.get('reason') or '-'} "
                 f"http={ev.get('http')} "
                 f"atraso_ms={ev.get('delay_sung_ms')}")
-    return "\n".join(resumo + out_theme + out) if (out or out_theme) else "\n".join(resumo + ["(telemetria sem versos ainda)"])
+    return "\n".join(out_theme + out) if (out or out_theme) else "(telemetria sem versos ainda)"
 
 
 _UNMATCHED_LOGGED: set = set()
@@ -6466,21 +6120,6 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
                        f"\"{_txt[:90]}\"")
         while len(_UNMATCHED_LOGGED) > 4000:
             _UNMATCHED_LOGGED.pop()
-        # 0.9.153 troca de faixa: fila/render da antiga fora
-        # (cache por track_id da musica inteira fica p/ replay).
-        _old_tracks = [t for t in _ANIM_CACHE if t != track_id]
-        if _old_tracks:
-            _ANIM_AHEAD_STATE["pending"] = {
-                it for it in _ANIM_AHEAD_STATE["pending"]
-                if it[0] == track_id}
-            _ANIM_AHEAD_STATE["urgent"] = {
-                it for it in _ANIM_AHEAD_STATE["urgent"]
-                if it[0] == track_id}
-            with _PERF_LOCK:
-                _PERF["track_changes"].append({
-                    "from": _old_tracks[-1], "to": track_id,
-                    "at": fmt_dt()})
-                del _PERF["track_changes"][:-20]
         _ANIM_CACHE.clear()
         if plan and lines:
             _VERSE_PLAN_LOG[:] = [
@@ -6523,7 +6162,7 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
     else:
         _anim_ahead(track_id, -1)
 
-def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
+def _anim_render(track_id: str, i: int) -> bytes | None:
     with _ANIM_LOCK:
         entry = _ANIM_CACHE.get(track_id)
         if not entry or i < -1 or i >= len(entry["lines"]):
@@ -6543,7 +6182,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
         teste_theme = entry.get("teste_a_theme")
         _bin_key = None
         if teste_a and teste_theme:
-            _bin_key = ("kin5-ss1-0.9.153", entry.get("lyrics_key"), i,
+            _bin_key = (entry.get("lyrics_key"), i,
                         teste_theme.get("theme"),
                         teste_theme.get("light"),
                         teste_theme.get("accent"),
@@ -6553,8 +6192,6 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
             if _hit:
                 entry["bins"][i] = _hit
                 entry["rendering"].discard(i)
-                _perf_note_render(track_id, i, 0, fila_ms,
-                                  len(_hit), True)
                 return _hit
     _render_t0 = time.time()
     _cancelled = False
@@ -6575,19 +6212,13 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                 return _f[1] >= 0
             if i < _f[1] - _ANIM_BEHIND_VERSES:
                 return True
-            if i > _f[1] and _f[1] >= 0:
-                # 0.9.152: futuro nao rouba o worker de NENHUM
-                # verso mais perto que falta (atual, proximo...).
-                # Antes so o atual cancelava: render do +5 podia
-                # segurar o worker com o +1 sem bin (404 com
-                # prontos 4/5 e fila vazia no log de 23:00).
-                for _near in range(max(_f[1], 0), i):
-                    if _near not in entry["bins"] and (
-                            (track_id, _near)
-                            in _ANIM_AHEAD_STATE["pending"]
-                            or (track_id, _near)
-                            in _ANIM_AHEAD_STATE["urgent"]):
-                        return True
+            if i > _f[1] and _f[1] >= 0 \
+                    and _f[1] not in entry["bins"] \
+                    and ((track_id, _f[1]) in _ANIM_AHEAD_STATE["pending"]
+                         or (track_id, _f[1]) in _ANIM_AHEAD_STATE["urgent"]):
+                # 0.9.151: nem o proximo (+1) rouba o worker do
+                # verso atual; era atraso em certas partes.
+                return True
             _age = _board_age_s()
             if _age is not None and _age > 6.0:
                 return True  # placa sumiu: nao renderiza a toa
@@ -6658,16 +6289,10 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                              and i < _f[1] - _ANIM_BEHIND_VERSES):
                 entry["bins"][i] = data
                 if _bin_key:
-                    # 0.9.152: bin KIN4 ~15KB; cache guarda a
-                    # musica inteira (replay/2a vez sem render).
-                    if len(_ESTILO_BIN_CACHE) >= 480:
+                    if len(_ESTILO_BIN_CACHE) >= 24:
                         _ESTILO_BIN_CACHE.pop(
                             next(iter(_ESTILO_BIN_CACHE)))
                     _ESTILO_BIN_CACHE[_bin_key] = data
-    if data:
-        _perf_note_render(track_id, i,
-                          int((time.time() - _render_t0) * 1000),
-                          fila_ms, len(data), False)
     return data
 
 # 0.9.45: janela prioritaria = verso atual + 5 seguintes sempre prontos
@@ -6675,7 +6300,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
 # fallback). Bonus atual+6..+8 cobre a fila ja enviada a placa, mas so
 # depois da janela de 5. /anim nunca renderiza inline (era o travamento:
 # handler renderizava por segundos e a placa desistia).
-_ANIM_AHEAD_VERSES = 200  # 0.9.153: pre-gera a musica inteira (prioridade atual>proximo>futuros); KIN5 ~9KB
+_ANIM_AHEAD_VERSES = 4  # 0.9.150: atual+4 (menos bins/memoria no Render free)
 _ANIM_AHEAD_EXTRA = 0
 # 0.9.142: 1 worker. No Render free (0,1 CPU) 2 workers de
 # render disputavam a mesma CPU e cada verso demorava ~o dobro
@@ -6693,7 +6318,7 @@ _ANIM_AHEAD_WORKERS = 1
 _ANIM_BEHIND_VERSES = 1  # 0.9.151: so o verso anterior (ancora pode estar 1 atras); passado alem disso e trabalho jogado fora
 _ANIM_AHEAD_STATE: dict[str, Any] = {
     "focus": None, "pending": set(), "urgent": set(), "inflight": set(),
-    "queued_at": {}, "workers": 0}
+    "workers": 0}
 
 
 def _anim_ahead_rank(item: tuple[str, int]) -> tuple:
@@ -6742,9 +6367,6 @@ def _anim_ahead_prune() -> None:
         keep.add((tid, i))
     _ANIM_AHEAD_STATE["pending"] = keep
     _ANIM_AHEAD_STATE["urgent"] &= keep
-    _ANIM_AHEAD_STATE["queued_at"] = {
-        k: v for k, v in _ANIM_AHEAD_STATE["queued_at"].items()
-        if k in keep or k in _ANIM_AHEAD_STATE["inflight"]}
 
 
 def _anim_ahead_worker() -> None:
@@ -6769,12 +6391,8 @@ def _anim_ahead_worker() -> None:
                 _ANIM_AHEAD_STATE["pending"].discard(item)
                 _ANIM_AHEAD_STATE["urgent"].discard(item)
                 _ANIM_AHEAD_STATE["inflight"].add(item)
-                _queued = _ANIM_AHEAD_STATE["queued_at"].pop(
-                    item, None)
-                _fila_ms = (int((time.time() - _queued) * 1000)
-                            if _queued else None)
             try:
-                _anim_render(item[0], item[1], fila_ms=_fila_ms)
+                _anim_render(item[0], item[1])
             finally:
                 with _ANIM_LOCK:
                     _ANIM_AHEAD_STATE["inflight"].discard(item)
@@ -6830,8 +6448,6 @@ def _anim_ahead(track_id: str, idx: int | None = None,
                         and j not in entry["rendering"] \
                         and (track_id, j) not in _ANIM_AHEAD_STATE["inflight"]:
                     _ANIM_AHEAD_STATE["pending"].add((track_id, j))
-                    _ANIM_AHEAD_STATE["queued_at"].setdefault(
-                        (track_id, j), time.time())
         if urgent is not None and (urgent == -1 or 0 <= urgent < n) \
                 and (focus[0] != track_id
                      or focus[1] - _ANIM_BEHIND_VERSES <= urgent
@@ -6840,8 +6456,6 @@ def _anim_ahead(track_id: str, idx: int | None = None,
                 and urgent not in entry["rendering"] \
                 and (track_id, urgent) not in _ANIM_AHEAD_STATE["inflight"]:
             _ANIM_AHEAD_STATE["pending"].add((track_id, urgent))
-            _ANIM_AHEAD_STATE["queued_at"].setdefault(
-                (track_id, urgent), time.time())
             _ANIM_AHEAD_STATE["urgent"].add((track_id, urgent))
         _anim_ahead_prune()
         want_workers = min(_ANIM_AHEAD_WORKERS,
@@ -6894,33 +6508,12 @@ def _anim_cached(track_id: str, i: int) -> bytes | None:
         if not entry:
             return None
         _f = _ANIM_AHEAD_STATE.get("focus")
-        if i == -1 and _f and _f[0] == track_id and _f[1] >= 0:
-            return None  # intro depois do verso comecar, idem
-        hit = entry["bins"].get(i)
-        if hit:
-            return hit
-        # 0.9.152: bin ja renderizado (cache da musica inteira)
-        # serve mesmo podado da janela/atras do foco. Antes era
-        # 404 p/ sempre num verso que a placa ainda achava atual
-        # (ancora atras), e esse 404 na frente da fila de
-        # download impedia os versos seguintes de baixar --
-        # trecho longo so no texto antigo. Servir do cache nao
-        # custa render; bin KIN4 pequeno nao trava a fila.
-        theme = entry.get("teste_a_theme")
-        if entry.get("teste_a") and theme:
-            key = ("kin5-ss1-0.9.153", entry.get("lyrics_key"), i,
-                   theme.get("theme"), theme.get("light"),
-                   theme.get("accent"),
-                   entry.get("title", "") if i == -1 else "",
-                   entry.get("artist", "") if i == -1 else "")
-            hit = _ESTILO_BIN_CACHE.get(key)
-            if hit:
-                entry["bins"][i] = hit
-                return hit
         if i >= 0 and _f and _f[0] == track_id \
                 and i < _f[1] - _ANIM_BEHIND_VERSES:
-            return None  # passado sem cache: nao renderiza a toa
-        return None
+            return None  # 0.9.143: passado alem da janela, nao serve
+        if i == -1 and _f and _f[0] == track_id and _f[1] >= 0:
+            return None  # intro depois do verso comecar, idem
+        return entry["bins"].get(i)
 
 def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
     """anim/next_anim/intro_anim e queue[].anim: index (-1=intro), start_ms
@@ -7325,7 +6918,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
     # (3050): o atraso era da fila, nao do lead.
     queue = []
     q_lo = idx if (not forced_intro and idx >= 0) else len(lines)  # 0.9.113: sem versos passados na fila
-    for qi in range(q_lo, min(len(lines), max(0, idx) + 9)):  # 0.9.152 atual + 8 seguintes (pre-download; nunca passados)
+    for qi in range(q_lo, min(len(lines), max(0, idx) + 6)):  # atual + 5 seguintes (nunca passados)
         q_start = int(lines[qi][0])
         q_end = (int(lines[qi + 1][0]) if qi + 1 < len(lines)
                  else int(state.get("duration_ms") or 0))
@@ -7695,19 +7288,8 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Retry-After", "1")
             self.end_headers(); self.wfile.write(b"0"); return
         _anim_stats_note(200, i, len(data))
-        with _PERF_LOCK:
-            _sk = (track_id, i)
-            _prev_send = _PERF["sends"].get(_sk)
-            _dup = bool(_prev_send and
-                        time.time() - _prev_send < 30)
-            if _dup:
-                _PERF["duplicate_sends"] += 1
-            _PERF["sends"][_sk] = time.time()
-            if len(_PERF["sends"]) > 400:
-                _PERF["sends"].pop(next(iter(_PERF["sends"])))
         _log_event("quadro-enviado",
-                   f"verso {i} [{track_id}] {len(data)} bytes"
-                   f"{' DUPLICADO' if _dup else ''} | "
+                   f"verso {i} [{track_id}] {len(data)} bytes | "
                    f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
