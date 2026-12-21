@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.159"
+VERSION = "0.9.160"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -2779,6 +2779,7 @@ _SPOTIFY: dict[str, Any] = {
     "lyrics_lines_track_id": "", "lyrics_fetching": "",
     "lyrics_generation": 0,
     "intro_key": "", "intro_until_ms": 0, "last_progress_ms": 0,
+    "intro_armed": True,
     "last_error": None, "connected": False, "now": None,
     "last_oauth_error": None, "last_oauth_at": None,
     # 0.9.150 diagnostico seguro de autorizacao (nunca o valor):
@@ -5248,6 +5249,27 @@ _PERF: dict[str, Any] = {
                            "max_total": None, "max_gap_s": None,
                            "last_gap_s": None},
     "last_state": None, "freeze_episodes": [], "last_boot": None,
+    # 0.9.160 Parte B: ledger /anim, correlacao, desenho parado,
+    # sem_quadro com detalhe, retry excedido, resumo de download
+    # (prova de reuso de conexao e de 0 bytes por faixa).
+    "anim_attempts": [], "falhas_correlacionadas": [],
+    "anim_send_counts": {},
+    "display_stuck_current": None, "display_stuck_episodes": [],
+    "display_stuck_events": [],
+    "sem_quadro_detalhe": None, "sem_quadro_detalhes": [],
+    "retry_excedido": 0, "retry_excedido_detalhes": [],
+    "bin_recebidos_detalhes": [], "handshake_ms_ring": [],
+    "download_resumo": {
+        "recebidos": 0, "falhas": 0, "zero_bytes": 0,
+        "recebidos_conn_reused": 0, "recebidos_conn_nova": 0,
+        "recebidos_conn_desconhecida": 0,
+        "falhas_conn_reused": 0, "falhas_conn_nova": 0,
+        "falhas_conn_desconhecida": 0,
+        "zero_bytes_conn_reused": 0, "zero_bytes_conn_nova": 0,
+        "zero_bytes_conn_desconhecida": 0,
+        "handshake_ms_ultimo": None, "handshake_ms_max": None,
+        "handshake_ms_media": None, "handshake_n": 0},
+    "download_resumo_por_faixa": {},
     "track_changes": [],
     "sem_quadro": 0, "fallback_antigo": 0,
     "fallback_legado": 0, "pedidos_indice_invalido": 0,
@@ -5300,7 +5322,7 @@ _HTTP_STATS: dict[str, Any] = {
     "poll_em_voo": 0, "poll_excecoes": 0, "poll_lento": 0,
     "poll_max_ms": 0, "telemetria_recebidas": 0,
     "telemetria_invalidas": 0, "handle_errors": 0,
-    "log_hits": 0, "req_seq": 0}
+    "log_hits": 0, "req_seq": 0, "conn_seq": 0}
 _HTTP_LOCK = threading.Lock()
 _HTTP_RING: list[dict[str, Any]] = []
 
@@ -5330,12 +5352,28 @@ def _http_stats_snapshot() -> dict[str, Any]:
            + snap["anim_stats"]["not_found_404"]
            + snap["anim_stats"]["not_modified_304"]
            + snap["anim_excecoes"] + snap["anim_em_voo"]))
+    # 0.9.160: equacao do CORPO do 200. ok_200 e contado na
+    # decisao (antes do write); sent_ok so apos o corpo inteiro
+    # aceito pela borda; write_errors cobre header/corpo/flush
+    # do 200; em_voo_200 cobre a janela entre decisao e fim.
+    # 404/304 so contam apos write ok; write falhando neles vira
+    # anim_excecoes + write_errors_404/304 (nunca equacao -1).
+    snap["equacao_corpo_200"] = (
+        snap["anim_stats"]["ok_200"]
+        - (snap["anim_stats"]["sent_ok"]
+           + snap["anim_stats"]["write_errors"]
+           + snap["anim_stats"].get("em_voo_200", 0)))
+    snap["sent_ok_rotulo"] = ("sent_ok = bytes aceitos pela borda "
+                              "do Render; nao prova chegada na placa")
     return snap
 
 
 _ANIM_STATS = {"requests": 0, "ok_200": 0, "not_found_404": 0,
+               # sent_ok = bytes aceitos pela borda do Render;
+               # NAO prova chegada na placa.
                "sent_ok": 0, "write_errors": 0, "bytes_sent": 0,
-               "not_modified_304": 0,
+               "not_modified_304": 0, "em_voo_200": 0,
+               "write_errors_404": 0, "write_errors_304": 0,
                "last_status": None, "last_index": None, "last_at": None,
                "last_bytes": None, "renders": 0, "render_errors": 0,
                "render_last_ms": None, "render_last_index": None,
@@ -5434,6 +5472,524 @@ def _reason_note(d: dict, reason) -> None:
     d[r] = d.get(r, 0) + 1
 
 
+# ---- 0.9.160: clamp, retry, falha da placa, desenho parado ----
+def _clamp_int(v, lo, hi):
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return max(lo, min(hi, n))
+
+
+def _clamp_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "1", "sim"):
+            return True
+        if s in ("false", "0", "nao", "não"):
+            return False
+    return None
+
+
+def _clamp_code(v):
+    # Retorno de API da placa: inteiro ou nome, nunca inventado.
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return max(-1000000, min(1000000, int(v)))
+    return _cap_str(v, 64)
+
+
+def _clamp_indices(v):
+    if not isinstance(v, (list, tuple)):
+        return None
+    out = []
+    for x in list(v)[:16]:
+        n = _clamp_int(x, -2, 999)
+        if n is not None:
+            out.append(n)
+    return out
+
+
+def _ev_first(ev, *names):
+    for n in names:
+        if ev.get(n) is not None:
+            return ev.get(n)
+    return None
+
+
+def _retry_policy_for_index(i):
+    # 0.9.160: teto/backoff comunicados a placa. O servidor
+    # nunca segura bin pronto (sem 429/delay): quem espera e a
+    # placa, entre tentativas dela.
+    if i == -100:
+        # Pacote intro+primeiros: mesmo teto da intro.
+        return {"classe": "intro_pack", "max_attempts": 3,
+                "backoff_ms": [600, 1200]}
+    if i == -1:
+        return {"classe": "intro", "max_attempts": 3,
+                "backoff_ms": [600, 1200]}
+    if isinstance(i, int) and 0 <= i <= 2:
+        return {"classe": "primeiros", "max_attempts": 3,
+                "backoff_ms": [500, 1000]}
+    return {"classe": "verso", "max_attempts": 3,
+            "backoff_ms": [700, 1400]}
+
+
+def _retry_policy_frame():
+    return {"intro_max": 3, "intro_backoff_ms": [600, 1200],
+            "primeiros_max": 3, "primeiros_backoff_ms": [500, 1000],
+            "verso_max": 3, "verso_backoff_ms": [700, 1400]}
+
+
+def _retry_after_ms_for(i, failures_count, status=200):
+    # Espera antes da PROXIMA tentativa se esta falhar. Na 3a
+    # tentativa (2 falhas ja registradas) nao ha proxima: 0.
+    pol = _retry_policy_for_index(i)
+    if status == 404:
+        # Renderizando: repete rapido so p/ protegido/atual;
+        # o teto de falhas nao se aplica a esperar o render.
+        return 500 if (i is not None
+                       and (i == -100 or -1 <= i <= 2)) else 1000
+    fc = failures_count or 0
+    if fc >= len(pol["backoff_ms"]):
+        return 0
+    return pol["backoff_ms"][fc]
+
+
+def _protected_active(focus_idx=None) -> bool:
+    # Intro/0-2 protegidos enquanto a janela da intro estiver
+    # ativa OU o foco estiver no comeco (<=2). Expira quando
+    # progresso > intro_until+3000 E foco > 2.
+    if focus_idx is not None and focus_idx <= 2:
+        return True
+    return _intro_window_active()
+
+
+def _board_failure_entry_locked(track_id, verse):
+    ent = _PERF["board_failures"].get((str(track_id or ""), verse))
+    if isinstance(ent, dict):
+        return ent
+    if isinstance(ent, (tuple, list)) and ent:  # legado 0.9.159
+        return {"count": 1, "first_epoch": ent[0],
+                "last_epoch": ent[0],
+                "last_kind": ent[1] if len(ent) > 1 else None,
+                "last_reason": None}
+    return None
+
+
+def _board_failure_note_locked(track_id, verse, kind, reason, epoch):
+    key = (str(track_id or ""), verse)
+    ent = _board_failure_entry_locked(track_id, verse)
+    if ent is None:
+        ent = {"count": 0, "first_epoch": epoch, "last_epoch": epoch,
+               "last_kind": kind, "last_reason": reason}
+    ent["count"] = int(ent.get("count") or 0) + 1
+    ent["last_epoch"] = epoch
+    ent["last_kind"] = kind
+    ent["last_reason"] = reason
+    _PERF["board_failures"].pop(key, None)
+    _PERF["board_failures"][key] = ent
+    while len(_PERF["board_failures"]) > 400:
+        _PERF["board_failures"].pop(next(iter(_PERF["board_failures"])))
+    return ent
+
+
+def _failure_detail_from_event(ev) -> dict:
+    # Whitelist estendida com clamp. Campo ausente = None
+    # ("nao reportado"), nunca inventado; firmware antigo nao
+    # quebra. Erro de soquete/TLS so aparece se a placa mandar.
+    kind = _cap_str(ev.get("kind"), 32)
+    expected = _clamp_int(_ev_first(ev, "expected_bytes", "bin_bytes"),
+                          0, 10485760)
+    received = _clamp_int(
+        _ev_first(ev, "received_bytes",
+                  "bin_bytes" if kind == "bin_received" else "received"),
+        0, 10485760)
+    attempt = _clamp_int(_ev_first(ev, "attempt", "attempts"), 0, 999)
+    d = {
+        "kind": kind, "at": ev.get("server_at"), "epoch": time.time(),
+        "track_id": _cap_str(ev.get("track_id")),
+        # -100 = pacote intro+primeiros no ledger/telemetria.
+        "verse": _clamp_int(ev.get("verse"), -100, 999),
+        "reason": _cap_str(ev.get("reason") or "?", 64),
+        "phase": _cap_str(_ev_first(ev, "phase", "fase"), 32),
+        "http": _clamp_int(ev.get("http"), 0, 999),
+        "expected_bytes": expected, "received_bytes": received,
+        "current_index": _clamp_int(ev.get("current_index"), -2, 999),
+        "display_drawn_index": _clamp_int(
+            _ev_first(ev, "display_drawn_index", "drawn_index", "drawn"),
+            -2, 999),
+        "queue_size": _clamp_int(ev.get("queue_size"), 0, 99),
+        "queue_indices": _clamp_indices(ev.get("queue_indices")),
+        "active_index": _clamp_int(ev.get("active_index"), -999, 999),
+        "total_jobs": _clamp_int(ev.get("total_jobs"), 0, 99),
+        "attempt": attempt, "attempts": attempt,
+        "progress_ms": _clamp_int(ev.get("progress_ms"), -1, 3600000),
+        "verse_start_ms": _clamp_int(ev.get("verse_start_ms"),
+                                     -1, 3600000),
+        "first_byte_ms": _clamp_int(ev.get("first_byte_ms"),
+                                    -1, 600000),
+        "last_byte_ms": _clamp_int(ev.get("last_byte_ms"), -1, 600000),
+        "deadline_ms": _clamp_int(ev.get("deadline_ms"), -1, 600000),
+        "timeout_kind": _cap_str(ev.get("timeout_kind"), 64),
+        "tls_handshake_ms": _clamp_int(
+            _ev_first(ev, "tls_handshake_ms", "handshake_ms", "tls_ms"),
+            -1, 600000),
+        "connect_ms": _clamp_int(ev.get("connect_ms"), -1, 600000),
+        "open_ms": _clamp_int(ev.get("open_ms"), -1, 600000),
+        "headers_ms": _clamp_int(ev.get("headers_ms"), -1, 600000),
+        "body_ms": _clamp_int(ev.get("body_ms"), -1, 600000),
+        "download_ms": _clamp_int(ev.get("download_ms"), -1, 600000),
+        "board_conn_id": _cap_str(
+            _ev_first(ev, "board_conn_id", "conn_id",
+                      "board_connection_id"), 64),
+        "board_conn_seq": _clamp_int(
+            _ev_first(ev, "board_conn_seq", "conn_seq",
+                      "connection_seq"), 0, 1000000),
+        "conn_reused": _clamp_bool(ev.get("conn_reused")),
+        "retry_after_ms": _clamp_int(ev.get("retry_after_ms"),
+                                     -1, 600000),
+        "server_req_id": _clamp_int(ev.get("server_req_id"),
+                                    0, 100000000),
+        "heap_internal_free": _clamp_int(ev.get("heap_internal_free"),
+                                         0, 16777216),
+        "heap_internal_largest": _clamp_int(
+            ev.get("heap_internal_largest"), 0, 16777216),
+        "heap_psram_free": _clamp_int(ev.get("heap_psram_free"),
+                                      0, 67108864),
+        "dl_stack_free": _clamp_int(ev.get("dl_stack_free"),
+                                    -1, 1048576),
+        "queued_bytes_at_break": _clamp_int(
+            ev.get("queued_bytes_at_break"), 0, 10485760),
+        "read_calls": _clamp_int(ev.get("read_calls"), 0, 100000),
+        "read_timeouts": _clamp_int(ev.get("read_timeouts"), 0, 100000),
+        "last_read_ret": _clamp_code(ev.get("last_read_ret")),
+        "last_read_err_code": _clamp_code(ev.get("last_read_err_code")),
+        "last_read_err_native": _clamp_code(
+            ev.get("last_read_err_native")),
+        "open_err_code": _clamp_code(ev.get("open_err_code")),
+        "open_err_native": _clamp_code(ev.get("open_err_native")),
+        "status_err_code": _clamp_code(ev.get("status_err_code")),
+        "status_err_native": _clamp_code(ev.get("status_err_native")),
+        "socket_errno": _clamp_int(
+            _ev_first(ev, "socket_errno", "errno"), -100000, 100000),
+        "socket_error": _cap_str(
+            _ev_first(ev, "socket_error", "socket_err"), 128),
+        "tls_error_code": _clamp_code(
+            _ev_first(ev, "tls_error_code", "mbedtls_error_code")),
+        "tls_error_flags": _clamp_code(ev.get("tls_error_flags")),
+        "tls_ret": _clamp_code(ev.get("tls_ret")),
+        "esp_err": _clamp_code(ev.get("esp_err")),
+        "native": _clamp_code(ev.get("native")),
+        "firmware": _cap_str(ev.get("firmware"), 64),
+        "boot": _cap_str(ev.get("boot"), 64)}
+    d["zero_bytes"] = bool(received == 0 and (expected or 0) > 0)
+    d["socket_error_reportado"] = bool(
+        d["socket_error"] or d["socket_errno"] not in (None, 0))
+    d["tls_error_reportado"] = bool(
+        d["tls_error_code"] not in (None, 0, "")
+        or d["tls_error_flags"] not in (None, 0, "")
+        or d["tls_ret"] not in (None, 0, ""))
+    d["retornos_reportados"] = any(
+        d[k] is not None for k in (
+            "last_read_ret", "last_read_err_code",
+            "last_read_err_native", "open_err_code",
+            "open_err_native", "status_err_code",
+            "status_err_native", "esp_err", "native"))
+    return d
+
+
+def _correlate_failure_locked(detail: dict) -> None:
+    # Exata por server_req_id (v139 ecoa o X-Anim-Req); senao
+    # inferida: ultima tentativa nao casada do mesmo
+    # track+verso nos 20s anteriores a chegada da telemetria.
+    attempts = _PERF["anim_attempts"]
+    match, matched = "nenhum", None
+    rid = detail.get("server_req_id")
+    if rid is not None:
+        for att in reversed(attempts):
+            if att.get("req_id") == rid:
+                match, matched = "exato", att
+                break
+    if matched is None:
+        for att in reversed(attempts):
+            if att.get("falha_correlacionada"):
+                continue
+            if att.get("track_id") != detail.get("track_id"):
+                continue
+            if att.get("index") != detail.get("verse"):
+                continue
+            fim = att.get("epoch_fim") or att.get("epoch_inicio") or 0
+            if 0 <= detail["epoch"] - fim <= 20:
+                match, matched = "inferido", att
+                break
+    detail["match"] = match
+    if matched is not None:
+        matched["falha_correlacionada"] = True
+        detail["server_req_id_inferido"] = (
+            matched.get("req_id") if match == "inferido" else None)
+        detail["server_status"] = matched.get("status")
+        detail["server_motivo"] = matched.get("motivo")
+        detail["server_sent_epoch"] = matched.get("epoch_fim")
+        detail["delta_chegada_falha_ms"] = int(
+            (detail["epoch"] - (matched.get("epoch_fim") or detail["epoch"]))
+            * 1000)
+        detail["server_bytes_esperados"] = matched.get("bytes_esperados")
+        detail["server_bytes_escritos"] = matched.get(
+            "bytes_escritos_app")
+        detail["server_header_ms"] = matched.get("header_ms")
+        detail["server_write_ms"] = matched.get("body_write_ms")
+        detail["server_handler_ms"] = matched.get("handler_ms")
+        detail["server_conn_id"] = matched.get("conn_id")
+        detail["server_conn_req_seq"] = matched.get("conn_req_seq")
+        detail["attempt_board_server"] = matched.get("attempt_board")
+    else:
+        detail["server_req_id_inferido"] = None
+        detail["server_status"] = None
+        detail["server_sent_epoch"] = None
+        detail["delta_chegada_falha_ms"] = None
+        detail["server_bytes_escritos"] = None
+        detail["server_write_ms"] = None
+        detail["server_conn_req_seq"] = None
+
+
+def _classify_failure_locked(detail: dict) -> None:
+    cls = []
+    kind = detail.get("kind")
+    if kind == "bin_cancelled":
+        cls.append("cancelado_" + str(detail.get("reason") or "?"))
+    if detail.get("zero_bytes") and detail.get("http") == 200:
+        cls.append("zero_bytes_http200")
+        headers = detail.get("headers_ms")
+        download = detail.get("download_ms")
+        first = detail.get("first_byte_ms")
+        phase = detail.get("phase")
+        # Causa provada na v138: gap de 3s ancorado no inicio
+        # do download; headers >3s => quebra antes do 1o Read,
+        # recebido=0, headers_ms ~= download_ms. Fase explicita
+        # da v139 (body_gap/body_total/body_error/body_eof)
+        # manda mais que a inferencia do padrao antigo.
+        if (headers is not None and headers > 3000
+                and first in (None, -1)
+                and phase not in ("body_gap", "body_total",
+                                  "body_error", "body_eof")):
+            if (first == -1 or (download is not None
+                                and abs(download - headers) <= 1000)):
+                cls.append(
+                    "deadline_antes_do_primeiro_read_headers_maior_3s")
+            else:
+                cls.append("compativel_deadline_antes_do_read")
+        if (detail.get("server_bytes_escritos") is not None
+                and detail.get("server_bytes_esperados")
+                and detail["server_bytes_escritos"]
+                >= detail["server_bytes_esperados"]):
+            cls.append("servidor_escreveu_tudo_ate_borda")
+        if not detail.get("socket_error_reportado") and \
+                not detail.get("tls_error_reportado"):
+            # Sem afirmar o que nao foi registrado.
+            cls.append("socket_tls_error_nao_reportado")
+    if detail.get("phase"):
+        cls.append("fase_" + str(detail["phase"]))
+    detail["classificacoes"] = cls
+    detail["classificacao"] = next(
+        (c for c in cls if c.startswith("deadline_antes")),
+        cls[0] if cls else None)
+
+
+def _download_resumo_note_locked(detail: dict, sucesso: bool) -> None:
+    r = _PERF["download_resumo"]
+    reused = detail.get("conn_reused")
+    suffix = ("conn_reused" if reused is True else
+              "conn_nova" if reused is False else "conn_desconhecida")
+    if sucesso:
+        r["recebidos"] += 1
+        r["recebidos_" + suffix] += 1
+    else:
+        r["falhas"] += 1
+        r["falhas_" + suffix] += 1
+    if detail.get("zero_bytes"):
+        r["zero_bytes"] += 1
+        r["zero_bytes_" + suffix] += 1
+    hs = detail.get("tls_handshake_ms")
+    if hs is None:
+        hs = detail.get("connect_ms")
+    if hs is not None and hs > 0:  # 0 = reuso, sem handshake
+        ring = _PERF["handshake_ms_ring"]
+        ring.append(hs)
+        del ring[:-60]
+        r["handshake_ms_ultimo"] = hs
+        r["handshake_ms_max"] = max(ring)
+        r["handshake_ms_media"] = round(sum(ring) / len(ring))
+        r["handshake_n"] = len(ring)
+    tid = detail.get("track_id")
+    if tid:
+        por = _PERF["download_resumo_por_faixa"]
+        ent = por.pop(tid, None) or {
+            "recebidos": 0, "falhas": 0, "zero_bytes": 0,
+            "conn_reused": 0, "conn_nova": 0,
+            "conn_desconhecida": 0, "versos_recebidos": [],
+            "ultimo_verso": None, "ultimo_epoch": None}
+        if sucesso:
+            ent["recebidos"] += 1
+            v = detail.get("verse")
+            if v is not None and v not in ent["versos_recebidos"]:
+                ent["versos_recebidos"].append(v)
+                ent["versos_recebidos"].sort()
+                del ent["versos_recebidos"][:-300]
+        else:
+            ent["falhas"] += 1
+        if detail.get("zero_bytes"):
+            ent["zero_bytes"] += 1
+        ent[suffix] += 1
+        ent["ultimo_verso"] = detail.get("verse")
+        ent["ultimo_epoch"] = detail.get("epoch")
+        por[tid] = ent
+        while len(por) > 8:
+            por.pop(next(iter(por)))
+
+
+def _anim_attempt_note_locked(rec: dict) -> None:
+    _PERF["anim_attempts"].append(rec)
+    del _PERF["anim_attempts"][:-120]
+    if rec.get("retry_excedido"):
+        _PERF["retry_excedido"] += 1
+        _PERF["retry_excedido_detalhes"].append(copy.deepcopy(rec))
+        del _PERF["retry_excedido_detalhes"][:-30]
+        _log_event("retry-excedido",
+                   f"req={rec.get('req_id')} verso={rec.get('index')} "
+                   f"faixa=[{rec.get('track_id')}] "
+                   f"attempt_board={rec.get('attempt_board')} "
+                   f"falhas_registradas={rec.get('falhas_registradas')} "
+                   "acima do teto de 3 tentativas da politica")
+
+
+def _display_stuck_eval_locked(source: str) -> None:
+    # Trigger do servidor: episodio pinado, log 1x no disparo.
+    # Abre com current-drawn>=3 (drawn>=-1) ou comeco sem
+    # desenho (drawn=-2 e current>=2). Atraso de 1-2 versos e
+    # intro nao disparam. Fecha ao alcancar, trocar de faixa
+    # ou pausar. Classificacao so por evidencia, sem causa
+    # fisica afirmada.
+    ls = _PERF.get("last_state") or {}
+    ep = _PERF.get("display_stuck_current")
+    track = ls.get("track_id")
+    cur = ls.get("current_index")
+    drawn = ls.get("display_drawn_index")
+    active = ls.get("spotify_active")
+    now = time.time()
+    def _close(motivo):
+        nonlocal ep
+        if ep is None:
+            return
+        ep["fim_epoch"] = now
+        ep["fim_at"] = fmt_dt()
+        ep["duracao_s"] = round(now - ep["inicio_epoch"], 1)
+        ep["fechou_por"] = motivo
+        _PERF["display_stuck_episodes"].append(ep)
+        del _PERF["display_stuck_episodes"][:-10]
+        _PERF["display_stuck_current"] = None
+        _log_event("desenho-parado-fim",
+                   f"faixa=[{ep.get('track_id')}] "
+                   f"classificacao={ep.get('classificacao')} "
+                   f"current_max={ep.get('current_max')} "
+                   f"drawn_inicial={ep.get('drawn_inicial')} "
+                   f"duracao_s={ep['duracao_s']} fechou_por={motivo}")
+        ep = None
+    if ep is not None:
+        if track and ep.get("track_id") and track != ep["track_id"]:
+            _close("troca_de_faixa")
+        elif active is False:
+            _close("pause")
+        elif (isinstance(cur, int) and isinstance(drawn, int)
+              and drawn >= cur - 1):
+            _close("alcancou")
+    if not isinstance(cur, int) or not isinstance(drawn, int):
+        return
+    if active is False:
+        return
+    stuck_cls = None
+    if drawn == -2 and cur >= 2:
+        stuck_cls = "inicio_sem_desenho"
+    elif drawn >= -1 and cur - drawn >= 3:
+        stuck_cls = "desenho_parado_poll_vivo"
+    if stuck_cls is None:
+        return
+    if ep is not None:
+        # Mesmo episodio: atualiza sem re-logar (dedupe por
+        # track+drawn inicial; drawn avancando sem alcancar
+        # nao abre episodio novo).
+        ep["last_seen_epoch"] = now
+        ep["current_max"] = max(ep.get("current_max") or cur, cur)
+        ep["drawn_atual"] = drawn
+        ep["queue_size"] = ls.get("queue_size")
+        ep["queue_indices"] = ls.get("queue_indices")
+        ep["heap_internal_free"] = ls.get("heap_internal_free")
+        ep["heap_internal_largest"] = ls.get("heap_internal_largest")
+        return
+    ep = {"inicio_epoch": now, "inicio_at": fmt_dt(),
+          "last_seen_epoch": now, "classificacao": stuck_cls,
+          "track_id": track, "titulo": ls.get("titulo"),
+          "current_inicial": cur, "current_max": cur,
+          "drawn_inicial": drawn, "drawn_atual": drawn,
+          "dedupe_key": [track, drawn],
+          "queue_size": ls.get("queue_size"),
+          "queue_indices": ls.get("queue_indices"),
+          "active_index": ls.get("active_index"),
+          "total_jobs": ls.get("total_jobs"),
+          "heap_internal_free": ls.get("heap_internal_free"),
+          "heap_internal_largest": ls.get("heap_internal_largest"),
+          "heap_psram_free": ls.get("heap_psram_free"),
+          "recovery_failures": ls.get("recovery_failures"),
+          "recovery_disabled": ls.get("recovery_disabled"),
+          "ultima_falha_correlacionada": copy.deepcopy(
+              _PERF["falhas_correlacionadas"][-1]
+              if _PERF["falhas_correlacionadas"] else None),
+          "source": source}
+    _PERF["display_stuck_current"] = ep
+    _log_event("desenho-parado",
+               f"classificacao={stuck_cls} faixa=[{track}] "
+               f"titulo={ls.get('titulo')} current={cur} "
+               f"drawn={drawn} queue={ls.get('queue_size')} "
+               f"indices={ls.get('queue_indices')} "
+               f"active={ls.get('active_index')} "
+               f"total_jobs={ls.get('total_jobs')} "
+               f"heap={ls.get('heap_internal_free')}/"
+               f"{ls.get('heap_internal_largest')} "
+               f"psram={ls.get('heap_psram_free')} via={source}")
+
+
+def _ready_at_note_locked(entry, i) -> None:
+    # Chamar com _ANIM_LOCK adquirido. ready_at por indice +
+    # log comeco-pronto quando intro/0-2 estiverem prontos.
+    ready_at = entry.setdefault("ready_at", {})
+    if i not in ready_at:
+        ready_at[i] = time.time()
+    lines = entry.get("lines") or []
+    if not lines or entry.get("comeco_pronto_logado"):
+        return
+    need = [-1] + [j for j in (0, 1, 2) if j < len(lines)]
+    if all(j in entry.get("bins", {}) for j in need):
+        entry["comeco_pronto_logado"] = True
+        detected = entry.get("detected_at")
+        def _rel(j):
+            v = ready_at.get(j)
+            return (int((v - detected) * 1000)
+                    if v and detected else None)
+        _log_event("comeco-pronto",
+                   f"faixa=[{entry.get('track_id')}] "
+                   f"letra_fetch_ms={entry.get('lyrics_fetch_ms')} "
+                   f"intro_ready_ms={_rel(-1)} v0_ready_ms={_rel(0)} "
+                   f"v1_ready_ms={_rel(1)} v2_ready_ms={_rel(2)} "
+                   f"protegidos_prontos={need}")
+
+
 def _last_state_update_locked(partial: dict, via: str) -> None:
     cur = dict(_PERF.get("last_state") or {})
     for k, v in partial.items():
@@ -5452,6 +6008,7 @@ def _last_state_update_locked(partial: dict, via: str) -> None:
         cur["servidor_now"] = _SPOTIFY.get("now")
         cur["servidor_track_id"] = _SPOTIFY.get("lyrics_track_id")
     _PERF["last_state"] = cur
+    _display_stuck_eval_locked(via)
 
 
 def _poll_status_note_locked(data: dict, via: str) -> None:
@@ -5542,6 +6099,9 @@ def _freeze_snapshot_locked(now=None) -> dict:
     elif poll_age is not None and poll_age >= 3:
         cls = "silencio_curto"
         evidencia.append(f"sem poll ha {poll_age}s (nominal 0,6s)")
+    elif isinstance(cur, int) and drawn == -2 and cur >= 2:
+        cls = "inicio_sem_desenho"
+        evidencia.append(f"current={cur} drawn=-2 (nada desenhado) com poll vivo")
     elif isinstance(cur, int) and isinstance(drawn, int) and cur - drawn >= 3:
         cls = "poll_vivo_display_parado"
         evidencia.append(f"current={cur} drawn={drawn} com poll vivo")
@@ -5574,6 +6134,11 @@ def _freeze_snapshot_locked(now=None) -> dict:
             "idades_placa_s": ages, "last_state": ls,
             "episodio_corrente": episodio,
             "episodios_fechados": copy.deepcopy(_PERF["freeze_episodes"][-10:]),
+            "desenho_parado": {
+                "corrente": copy.deepcopy(
+                    _PERF.get("display_stuck_current")),
+                "episodios": copy.deepcopy(
+                    _PERF["display_stuck_episodes"][-10:])},
             "server_boot_id": _PROCESS_BOOT_ID,
             "server_uptime_s": round(now - _PROCESS_STARTED_AT, 1)}
 
@@ -5588,6 +6153,26 @@ def _diag_snapshot() -> dict:
                 "ultimos_10": copy.deepcopy(_PERF["poll_status_ring"][-10:])},
             "last_state": freeze["last_state"],
             "freeze": freeze,
+            "desenho_parado": freeze.get("desenho_parado"),
+            "anim_attempts": copy.deepcopy(_PERF["anim_attempts"][-15:]),
+            "falhas_correlacionadas": copy.deepcopy(
+                _PERF["falhas_correlacionadas"][-10:]),
+            "download_resumo": copy.deepcopy(_PERF["download_resumo"]),
+            "download_resumo_por_faixa": copy.deepcopy(
+                _PERF["download_resumo_por_faixa"]),
+            "bin_recebidos": copy.deepcopy(
+                _PERF["bin_recebidos_detalhes"][-10:]),
+            "board_failures": [
+                {"track_id": k[0], "verse": k[1], **copy.deepcopy(v)}
+                if isinstance(v, dict) else
+                {"track_id": k[0], "verse": k[1], "legado": str(v)}
+                for k, v in list(_PERF["board_failures"].items())[-20:]],
+            "retry_excedido": _PERF["retry_excedido"],
+            "retry_excedido_detalhes": copy.deepcopy(
+                _PERF["retry_excedido_detalhes"][-10:]),
+            "sem_quadro": _PERF["sem_quadro"],
+            "sem_quadro_detalhe": copy.deepcopy(
+                _PERF.get("sem_quadro_detalhe")),
             "contadores_placa": {
                 "bin_cancelled": _PERF["bin_cancelled"],
                 "bin_cancelled_razoes": dict(_PERF["bin_cancelled_razoes"]),
@@ -5616,11 +6201,13 @@ def _log_event(kind: str, detail: str) -> None:
         del _EVENT_LOG[:-400]  # 0.9.150: ultimos 400 eventos (memoria)
 
 
-def _anim_stats_note(status: int, index, nbytes=None) -> None:
+def _anim_stats_note(status: int, index, nbytes=None,
+                     contar_status=True) -> None:
     with _ANIM_LOCK:
         _ANIM_STATS["requests"] += 1
-        _ANIM_STATS[{200: "ok_200", 304: "not_modified_304"}.get(
-            status, "not_found_404")] += 1
+        if contar_status:
+            _ANIM_STATS[{200: "ok_200", 304: "not_modified_304"}.get(
+                status, "not_found_404")] += 1
         _ANIM_STATS["last_status"] = status
         _ANIM_STATS["last_index"] = index
         _ANIM_STATS["last_at"] = fmt_dt()
@@ -6711,53 +7298,117 @@ def _telemetry_add(events) -> int:
                 elif ev.get("kind") in ("bin_truncado", "bin_missing",
                                         "bin_discarded", "bin_cancelled"):
                     _kind = ev.get("kind")
-                    _detail = {
-                        "kind": _kind, "at": ev.get("server_at"),
-                        "epoch": time.time(),
-                        "track_id": _cap_str(ev.get("track_id")),
-                        "verse": ev.get("verse"),
-                        "reason": _cap_str(ev.get("reason") or "?", 64),
-                        "http": ev.get("http"),
-                        "expected_bytes": ev.get("expected_bytes"),
-                        "received_bytes": ev.get("received_bytes"),
-                        "phase": _cap_str(ev.get("phase"), 32),
-                        "current_index": ev.get("current_index"),
-                        "queue_size": ev.get("queue_size"),
-                        "queue_indices": ev.get("queue_indices"),
-                        "active_index": ev.get("active_index"),
-                        "total_jobs": ev.get("total_jobs"),
-                        "attempts": ev.get("attempts"),
-                        "download_ms": ev.get("download_ms"),
-                        "conn_reused": ev.get("conn_reused"),
-                        "headers_ms": ev.get("headers_ms"),
-                        "firmware": ev.get("firmware"), "boot": ev.get("boot")}
+                    _detail = _failure_detail_from_event(ev)
+                    _correlate_failure_locked(_detail)
+                    _classify_failure_locked(_detail)
+                    ev["_server_detail"] = _detail
                     _PERF["bin_detalhes"].append(_detail)
                     del _PERF["bin_detalhes"][:-60]
+                    _PERF["falhas_correlacionadas"].append(
+                        copy.deepcopy(_detail))
+                    del _PERF["falhas_correlacionadas"][:-60]
                     if _kind == "bin_cancelled":
-                        # Cancelado nao e retry legitimo de duplicado.
+                        # Cancelado nao e falha nem retry legitimo.
                         _PERF["bin_cancelled"] += 1
                         _reason_note(_PERF["bin_cancelled_razoes"],
                                      _detail["reason"])
                     else:
-                        _fk = (str(ev.get("track_id") or ""), ev.get("verse"))
-                        _PERF["board_failures"][_fk] = (time.time(), _kind)
-                        if len(_PERF["board_failures"]) > 400:
-                            _PERF["board_failures"].pop(
-                                next(iter(_PERF["board_failures"])))
+                        _board_failure_note_locked(
+                            _detail["track_id"], _detail["verse"],
+                            _kind, _detail["reason"], _detail["epoch"])
                         _PERF[_kind] += 1
-                        _reason_note(_PERF[_kind + "_razoes"], _detail["reason"])
+                        _reason_note(_PERF[_kind + "_razoes"],
+                                     _detail["reason"])
+                        _download_resumo_note_locked(_detail, False)
+                        _log_event(
+                            "bin-falha-placa",
+                            f"{_kind} verso={_detail['verse']} "
+                            f"faixa=[{_detail['track_id']}] "
+                            f"classificacao={_detail['classificacao']} "
+                            f"classificacoes={_detail['classificacoes']} "
+                            f"http={_detail['http']} "
+                            f"esperado={_detail['expected_bytes']} "
+                            f"recebido={_detail['received_bytes']} "
+                            f"headers_ms={_detail['headers_ms']} "
+                            f"download_ms={_detail['download_ms']} "
+                            f"first_byte_ms={_detail['first_byte_ms']} "
+                            f"conn_reused={_detail['conn_reused']} "
+                            f"board_conn={_detail['board_conn_id']}/"
+                            f"{_detail['board_conn_seq']} "
+                            f"handshake_ms={_detail['tls_handshake_ms']} "
+                            f"heap={_detail['heap_internal_free']}/"
+                            f"{_detail['heap_internal_largest']} "
+                            f"psram={_detail['heap_psram_free']} "
+                            f"socket_error="
+                            f"{_detail['socket_error'] or _detail['socket_errno'] or 'nao_reportado'} "
+                            f"tls_error="
+                            f"{_detail['tls_error_code'] if _detail['tls_error_reportado'] else 'nao_reportado'} "
+                            f"match={_detail['match']} "
+                            f"server_req_id={_detail['server_req_id'] or _detail['server_req_id_inferido']} "
+                            f"server_bytes_escritos={_detail['server_bytes_escritos']}")
                     _last_state_update_locked({
                         "track_id": _detail["track_id"],
                         "current_index": _detail["current_index"],
+                        "display_drawn_index": _detail["display_drawn_index"],
                         "queue_size": _detail["queue_size"],
                         "queue_indices": _detail["queue_indices"],
                         "active_index": _detail["active_index"],
                         "total_jobs": _detail["total_jobs"],
+                        "heap_internal_free": _detail["heap_internal_free"],
+                        "heap_internal_largest": _detail["heap_internal_largest"],
+                        "heap_psram_free": _detail["heap_psram_free"],
                         "ultimo_erro": f"{_kind}:{_detail['reason']} "
                                        f"verso={_detail['verse']} "
                                        f"esperado={_detail['expected_bytes']} "
-                                       f"recebido={_detail['received_bytes']}",
-                        "firmware": ev.get("firmware")}, _kind)
+                                       f"recebido={_detail['received_bytes']} "
+                                       f"classificacao={_detail['classificacao']}",
+                        "firmware": _detail["firmware"]}, _kind)
+                elif ev.get("kind") == "bin_received":
+                    _detail = _failure_detail_from_event(ev)
+                    _correlate_failure_locked(_detail)
+                    _classify_failure_locked(_detail)
+                    ev["_server_detail"] = _detail
+                    _PERF["bin_recebidos_detalhes"].append(_detail)
+                    del _PERF["bin_recebidos_detalhes"][:-60]
+                    _download_resumo_note_locked(_detail, True)
+                    # Sucesso zera falhas/tentativas do verso:
+                    # retry_excedido so conta sequencia de falhas.
+                    _PERF["board_failures"].pop(
+                        (str(_detail["track_id"] or ""),
+                         _detail["verse"]), None)
+                    _PERF["anim_send_counts"].pop(
+                        (str(_detail["track_id"] or ""),
+                         _detail["verse"]), None)
+                    _last_state_update_locked({
+                        "track_id": _detail["track_id"],
+                        "current_index": _detail["current_index"],
+                        "display_drawn_index": _detail["display_drawn_index"],
+                        "queue_size": _detail["queue_size"],
+                        "queue_indices": _detail["queue_indices"],
+                        "active_index": _detail["active_index"],
+                        "total_jobs": _detail["total_jobs"],
+                        "heap_internal_free": _detail["heap_internal_free"],
+                        "heap_internal_largest": _detail["heap_internal_largest"],
+                        "heap_psram_free": _detail["heap_psram_free"],
+                        "firmware": _detail["firmware"]}, "bin_received")
+                elif ev.get("kind") in ("display_stuck", "desenho_parado"):
+                    _detail = _failure_detail_from_event(ev)
+                    ev["_server_detail"] = _detail
+                    _PERF["display_stuck_events"].append(_detail)
+                    del _PERF["display_stuck_events"][:-30]
+                    _last_state_update_locked({
+                        "track_id": _detail["track_id"],
+                        "current_index": _detail["current_index"],
+                        "display_drawn_index": _detail["display_drawn_index"],
+                        "queue_size": _detail["queue_size"],
+                        "queue_indices": _detail["queue_indices"],
+                        "active_index": _detail["active_index"],
+                        "total_jobs": _detail["total_jobs"],
+                        "heap_internal_free": _detail["heap_internal_free"],
+                        "heap_internal_largest": _detail["heap_internal_largest"],
+                        "heap_psram_free": _detail["heap_psram_free"],
+                        "ultimo_erro": f"desenho_parado:{_detail['reason']}",
+                        "firmware": _detail["firmware"]}, "display_stuck")
                 elif ev.get("kind") == "recovery":
                     _rec = {
                         "at": ev.get("server_at"), "epoch": time.time(),
@@ -6772,7 +7423,18 @@ def _telemetry_add(events) -> int:
                         "recovery_disabled": ev.get("recovery_disabled"),
                         "stuck_ms": ev.get("stuck_ms"),
                         "queue_size": ev.get("queue_size"),
+                        "queue_indices": _clamp_indices(
+                            ev.get("queue_indices")),
                         "current_index": ev.get("current_index"),
+                        "display_drawn_index": _clamp_int(
+                            _ev_first(ev, "display_drawn_index",
+                                      "drawn_index", "drawn"), -2, 999),
+                        "heap_internal_free": _clamp_int(
+                            ev.get("heap_internal_free"), 0, 16777216),
+                        "heap_internal_largest": _clamp_int(
+                            ev.get("heap_internal_largest"), 0, 16777216),
+                        "heap_psram_free": _clamp_int(
+                            ev.get("heap_psram_free"), 0, 67108864),
                         "firmware": ev.get("firmware"), "boot": ev.get("boot")}
                     _PERF["recovery_events"].append(_rec)
                     del _PERF["recovery_events"][:-30]
@@ -6792,15 +7454,39 @@ def _telemetry_add(events) -> int:
                     _last_state_update_locked({
                         "track_id": _rec["track_id"],
                         "current_index": _rec["current_index"],
+                        "display_drawn_index": _rec["display_drawn_index"],
                         "queue_size": _rec["queue_size"],
+                        "queue_indices": _rec["queue_indices"],
+                        "heap_internal_free": _rec["heap_internal_free"],
+                        "heap_internal_largest": _rec["heap_internal_largest"],
+                        "heap_psram_free": _rec["heap_psram_free"],
                         "recovery_failures": _rec["failures_consecutive"],
                         "recovery_disabled": _rec["recovery_disabled"],
                         "ultimo_erro": f"recovery:{_rec['result']}:{_rec['reason']}",
                         "firmware": ev.get("firmware")}, "recovery")
                 elif ev.get("kind") == "sem_quadro":
                     _PERF["sem_quadro"] += 1
+                    _detail = _failure_detail_from_event(ev)
+                    ev["_server_detail"] = _detail
+                    _PERF["sem_quadro_detalhe"] = _detail
+                    _PERF["sem_quadro_detalhes"].append(_detail)
+                    del _PERF["sem_quadro_detalhes"][:-20]
                     if _PERF["aguardando_animacao_desde"] is None:
                         _PERF["aguardando_animacao_desde"] = time.time()
+                    _last_state_update_locked({
+                        "track_id": _detail["track_id"],
+                        "current_index": _detail["current_index"],
+                        "display_drawn_index": _detail["display_drawn_index"],
+                        "queue_size": _detail["queue_size"],
+                        "queue_indices": _detail["queue_indices"],
+                        "active_index": _detail["active_index"],
+                        "total_jobs": _detail["total_jobs"],
+                        "heap_internal_free": _detail["heap_internal_free"],
+                        "heap_internal_largest": _detail["heap_internal_largest"],
+                        "heap_psram_free": _detail["heap_psram_free"],
+                        "ultimo_erro": f"sem_quadro verso={_detail['verse']} "
+                                       f"motivo={_detail['reason']}",
+                        "firmware": _detail["firmware"]}, "sem_quadro")
                 elif ev.get("kind") == "fallback":
                     _m = re.search(r"v(\d+)",
                                    str(ev.get("firmware") or ""))
@@ -6858,7 +7544,12 @@ def _telemetry_text() -> str:
             "recovery_stats", "poll_status_last", "poll_status_ring",
             "poll_status_resumo", "last_state", "freeze_episodes",
             "last_boot",
-            "sem_quadro", "fallback_antigo", "fallback_legado",
+            "sem_quadro", "sem_quadro_detalhe",
+            "anim_attempts", "falhas_correlacionadas",
+            "display_stuck_current", "display_stuck_episodes",
+            "download_resumo", "download_resumo_por_faixa",
+            "retry_excedido",
+            "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
             "board_heartbeat", "poll_timeouts")}
@@ -6877,7 +7568,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.159] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.160] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -6900,7 +7591,7 @@ def _telemetry_text() -> str:
         f"idades_placa_s={_board_ages_s()}",
         f"[resumo] sem_quadro={_perf['sem_quadro']} "
         f"texto_antigo={_perf['fallback_antigo']} "
-        f"(v138: tem que ser 0) | "
+        f"(v139: tem que ser 0) | "
         f"fallback_legado={_perf['fallback_legado']} | "
         f"pedidos_indice_invalido="
         f"{_perf['pedidos_indice_invalido']} | "
@@ -6927,10 +7618,20 @@ def _telemetry_text() -> str:
         f"missing_razoes={_perf.get('bin_missing_razoes')} | "
         f"detalhes={list(_perf.get('bin_detalhes') or [])[-20:]}",
         f"[boot] ultimo={_perf.get('last_boot')}",
+        f"[anim_attempts] ultimas_15={list(_perf.get('anim_attempts') or [])[-15:]}",
+        f"[falhas_correlacionadas] ultimas_10={list(_perf.get('falhas_correlacionadas') or [])[-10:]}",
+        f"[desenho_parado] corrente={_perf.get('display_stuck_current')} | "
+        f"episodios={list(_perf.get('display_stuck_episodes') or [])[-10:]}",
+        f"[download_resumo] {_perf.get('download_resumo')} | "
+        f"por_faixa={_perf.get('download_resumo_por_faixa')} | "
+        f"retry_excedido={_perf.get('retry_excedido')} | "
+        f"sem_quadro_detalhe={_perf.get('sem_quadro_detalhe')} | "
+        "sent_ok = bytes aceitos pela borda do Render; "
+        "nao prova chegada na placa",
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v138, toque uma musica "
+                "grave o firmware TESTE A v139, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -7011,11 +7712,15 @@ def _telemetry_text() -> str:
                 f"recovery_disabled={ev.get('recovery_disabled')} "
                 f"firmware={ev.get('firmware')} boot={ev.get('boot')}")
         elif kind in ("bin_missing", "bin_truncado", "bin_discarded",
-                      "bin_cancelled", "fallback",
+                      "bin_cancelled", "bin_received", "fallback",
                       "sem_quadro", "animacao_voltou",
+                      "display_stuck", "desenho_parado",
                       "poll_watchdog", "download_watchdog",
                       "download_timeout", "recovery",
                       "verse_dropped"):
+            _det = ev.get("_server_detail")
+            if _det is None and kind.startswith("bin_"):
+                _det = _failure_detail_from_event(ev)
             out.append(
                 f"[{ev['server_at']}] {kind} verso {ev.get('verse')} "
                 f"faixa=[{ev.get('track_id')}] "
@@ -7029,7 +7734,8 @@ def _telemetry_text() -> str:
                 f"active={ev.get('active_index')} total_jobs={ev.get('total_jobs')} "
                 f"atraso_ms={ev.get('delay_sung_ms')} "
                 f"firmware={ev.get('firmware')} boot={ev.get('boot')} "
-                f"recovery_failures={ev.get('recovery_failures')}")
+                f"recovery_failures={ev.get('recovery_failures')} "
+                f"detalhe={_det}")
     return "\n".join(resumo + out_theme + out) if (out or out_theme) else "\n".join(resumo + ["(telemetria sem versos ainda)"])
 
 
@@ -7046,14 +7752,19 @@ _ESTILO_BIN_KEY_VERSION = "kin5-ss1-0.9.155"  # bytes KIN5 inalterados
 
 def _estilo_bin_key(entry, i):
     theme = entry.get("teste_a_theme") or {}
-    return (_ESTILO_BIN_KEY_VERSION, entry.get("lyrics_key"), i,
+    # 0.9.160: intro (-1) so depende de titulo/artista/tema;
+    # lyrics_key fora da chave p/ reaproveitar a intro
+    # pre-letra (bytes identicos) quando a letra chega e o
+    # tema nao muda. Versos continuam com lyrics_key.
+    return (_ESTILO_BIN_KEY_VERSION,
+            None if i == -1 else entry.get("lyrics_key"), i,
             theme.get("theme"), theme.get("light"),
             theme.get("accent"),
             entry.get("title", "") if i == -1 else "",
             entry.get("artist", "") if i == -1 else "")
 
 
-def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', genres=None, energy=None, bpm=None, focus_idx=None, energy_source=None, bpm_source=None, analysis_lines=None, language_info=None, log_unmatched=True, force=False) -> None:
+def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', genres=None, energy=None, bpm=None, focus_idx=None, energy_source=None, bpm_source=None, analysis_lines=None, language_info=None, log_unmatched=True, force=False, detected_at=None, lyrics_fetch_ms=None) -> None:
     # 0.9.46: toda faixa gera KIN1 ja no setup; sem letra sincronizada
     # ainda sai a intro poster (indice -1) em vez de 404/fallback.
     if not track_id or (_KIN is None and not _teste_a_track()):
@@ -7088,12 +7799,38 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
         _teste_theme = (_teste_a_theme_for(
             track_id, lines, title, artist, genres=genres,
             energy=energy, bpm=bpm) if _estilo else None)
-        _keep_bins = (dict(cur.get("bins") or {})
-                      if cur and cur.get("lyrics_key") == _lyr_hash
-                      and cur.get("title") == title
-                      and cur.get("artist") == artist
-                      and cur.get("teste_a_theme") == _teste_theme
-                      else {})
+        _cur_theme = (cur or {}).get("teste_a_theme") or {}
+        _new_theme = _teste_theme or {}
+        _intro_identity_same = bool(
+            cur and cur.get("title") == title
+            and cur.get("artist") == artist
+            and _cur_theme.get("theme") == _new_theme.get("theme")
+            and _cur_theme.get("light") == _new_theme.get("light")
+            and _cur_theme.get("accent") == _new_theme.get("accent"))
+        if cur and cur.get("lyrics_key") == _lyr_hash \
+                and cur.get("title") == title \
+                and cur.get("artist") == artist \
+                and cur.get("teste_a_theme") == _teste_theme:
+            _keep_bins = dict(cur.get("bins") or {})
+        elif _intro_identity_same and -1 in (cur.get("bins") or {}):
+            # 0.9.160: letra chegou, tema/titulo/artista iguais:
+            # intro pre-letra preservada, sem re-render competindo
+            # com os versos 0-2 no worker unico.
+            _keep_bins = {-1: cur["bins"][-1]}
+            _log_event("intro-preservada",
+                       f"faixa=[{track_id}] {title} — {artist} "
+                       f"bin_intro={len(_keep_bins[-1])} bytes "
+                       "reaproveitado apos a letra chegar "
+                       "(mesmo tema/titulo/artista)")
+        else:
+            _keep_bins = {}
+            if cur and -1 in (cur.get("bins") or {}):
+                _log_event("intro-re-render",
+                           f"faixa=[{track_id}] {title} — {artist} "
+                           "intro sera re-renderizada: tema/titulo/"
+                           "artista mudou com a letra "
+                           f"tema {_cur_theme.get('theme')}->"
+                           f"{_new_theme.get('theme')}")
         pack = plan = None
         try:
             if _estilo:
@@ -7178,14 +7915,32 @@ def _anim_setup(track_id: str, lines: list, title: str = '', artist: str = '', g
                     "section": d.get("section_label"),
                 } for d in plan]})
             del _VERSE_PLAN_LOG[:-2]
+        _ready_at = {j: v for j, v in
+                     ((cur or {}).get("ready_at") or {}).items()
+                     if j in _keep_bins}
         _ANIM_CACHE[track_id] = {"lines": lines, "pack": pack, "plan": plan,
                                  "teste_a": _estilo,
                                  "lyrics_key": _lyr_hash,
                                  "teste_a_theme": _teste_theme,
                                  "bins": _keep_bins,
+                                 "ready_at": _ready_at,
+                                 "detected_at": (
+                                     (cur or {}).get("detected_at")
+                                     or detected_at or time.time()),
+                                 "lyrics_fetch_ms": (
+                                     lyrics_fetch_ms
+                                     if lyrics_fetch_ms is not None
+                                     else (cur or {}).get(
+                                         "lyrics_fetch_ms")),
+                                 "comeco_pronto_logado": bool(
+                                     (cur or {}).get(
+                                         "comeco_pronto_logado")),
+                                 "track_id": track_id,
                                  "rendering": set(), "key": _key,
                                  "title": title, "artist": artist,
                                  "language": dict(language_info or {})}
+        _ready_at_note_locked(_ANIM_CACHE[track_id], -1) \
+            if -1 in _keep_bins else None
         _focus = _ANIM_AHEAD_STATE.get("focus")
     # 0.9.115: foco = verso atual de verdade (antes resetava p/
     # intro e os workers renderizavam versos ja passados enquanto
@@ -7205,6 +7960,8 @@ def _intro_window_active() -> bool:
     intro, recebia 404 duas vezes e a fila de download travava
     atras dela. Enquanto a janela estiver ativa, intro nao
     cancela, nao sai da fila e bin pronto e servido."""
+    if _SPOTIFY.get("intro_armed") is False:
+        return False  # detectada no meio: sem titulo no meio
     until = int(_SPOTIFY.get("intro_until_ms") or 0)
     last = int(_SPOTIFY.get("last_progress_ms") or 0)
     return until > 0 and last <= until + 3000
@@ -7221,7 +7978,8 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
             return None
         _f = _ANIM_AHEAD_STATE.get("focus")
         if i >= 0 and _f and _f[0] == track_id \
-                and i < _f[1] - _ANIM_BEHIND_VERSES:
+                and i < _f[1] - _ANIM_BEHIND_VERSES \
+                and not (i <= 2 and _protected_active(_f[1])):
             return None  # 0.9.143: so passado alem da janela
         entry["rendering"].add(i)
         _entry_ref = entry
@@ -7237,6 +7995,7 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                 _ESTILO_BIN_CACHE.pop(_bin_key, None)
                 _ESTILO_BIN_CACHE[_bin_key] = _hit  # LRU real
                 entry["bins"][i] = _hit
+                _ready_at_note_locked(entry, i)
                 _perf_note_render(track_id, i, 0, fila_ms,
                                   len(_hit), True)
                 entry["rendering"].discard(i)
@@ -7263,8 +8022,9 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
             if not _f or _f[0] != track_id:
                 return False
             if i == -1:
-                return _f[1] >= 0 and not _intro_window_active()
-            if i < _f[1] - _ANIM_BEHIND_VERSES:
+                return _f[1] >= 0 and not _protected_active(_f[1])
+            if i < _f[1] - _ANIM_BEHIND_VERSES \
+                    and not (i <= 2 and _protected_active(_f[1])):
                 return True
             if i > _f[1] and _f[1] >= 0:
                 # 0.9.152: futuro nao rouba o worker de NENHUM
@@ -7280,7 +8040,8 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                             in _ANIM_AHEAD_STATE["urgent"]):
                         return True
             _age = _board_age_s()
-            if _age is not None and _age > 6.0:
+            if _age is not None and _age > 6.0 \
+                    and not (i <= 2 and _protected_active(_f[1])):
                 return True  # placa sumiu: nao renderiza a toa
             return False
     try:
@@ -7302,7 +8063,8 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
                       or track_id != _SPOTIFY.get("lyrics_track_id"))
             _f2 = _ANIM_AHEAD_STATE.get("focus")
             if i >= 0 and _f2 and _f2[0] == track_id \
-                    and i < _f2[1] - _ANIM_BEHIND_VERSES:
+                    and i < _f2[1] - _ANIM_BEHIND_VERSES \
+                    and not (i <= 2 and _protected_active(_f2[1])):
                 _stale = True
         if _stale:
             _log_event("render-descartado",
@@ -7349,8 +8111,11 @@ def _anim_render(track_id: str, i: int, fila_ms=None) -> bytes | None:
             entry["rendering"].discard(i)
             _f = _ANIM_AHEAD_STATE.get("focus")
             if data and not (i >= 0 and _f and _f[0] == track_id
-                             and i < _f[1] - _ANIM_BEHIND_VERSES):
+                             and i < _f[1] - _ANIM_BEHIND_VERSES
+                             and not (i <= 2
+                                      and _protected_active(_f[1]))):
                 entry["bins"][i] = data
+                _ready_at_note_locked(entry, i)
                 if _bin_key:
                     # 0.9.152: bin KIN4 ~15KB; cache guarda a
                     # musica inteira (replay/2a vez sem render).
@@ -7402,12 +8167,13 @@ def _anim_ahead_rank(item: tuple[str, int]) -> tuple:
         return (0, 0.0, i)
     if i == f + 1:
         return (0, 0.5, i)  # 0.9.77: proximo verso logo apos o atual
+    if -1 <= i <= 2 and _protected_active(f):
+        # 0.9.160: intro/0-2 protegidos logo apos atual/proximo,
+        # antes de qualquer futuro; fora da protecao, intro
+        # nunca rouba o worker e 0-2 voltam a ser passado comum.
+        return (0, 0.6 + 0.05 * (i + 1), i)
     if i == -1:
-        # 0.9.156: intro na janela renderiza logo apos
-        # atual/proximo; fora da janela, nunca rouba worker.
-        if f == -1:
-            return (0, 0.0, i)
-        return (0, 0.75, i) if _intro_window_active() else (8, 0.0, i)
+        return (8, 0.0, i)
     if i > f:
         d = i - f
         if item in _ANIM_AHEAD_STATE["urgent"]:
@@ -7430,14 +8196,26 @@ def _anim_ahead_prune() -> None:
         entry = _ANIM_CACHE.get(tid)
         if not entry or i < -1 or i >= len(entry["lines"]):
             continue
-        if i in entry["bins"] or i in entry["rendering"]:
+        if i in entry["bins"]:
+            continue  # pronto: pending nao precisa mais
+        if focus and tid == focus[0] \
+                and -1 <= i <= 2 and _protected_active(focus[1]):
+            # Protegido (janela da intro ativa ou foco<=2) nao
+            # poda nem rendering/inflight: o worker tira da
+            # pending p/ renderizar e a poda antiga apagava o
+            # -1 da fila protegida (foco5 janela ativa virava
+            # {0,1,2,7,8}). Manter nao duplica render: worker
+            # descarta ao pegar, _anim_render devolve bin/None
+            # se ja pronto/rendering, e com o bin no cache a
+            # poda acima tira. Expira com progresso >
+            # intro_until+3000 E foco>2 (_protected_active).
+            keep.add((tid, i))
+            continue
+        if i in entry["rendering"]:
             continue
         if (tid, i) in _ANIM_AHEAD_STATE["inflight"]:
             continue
         if focus and tid == focus[0]:
-            if i == -1 and _intro_window_active():
-                keep.add((tid, i))
-                continue
             if i < focus[1] - _ANIM_BEHIND_VERSES:
                 continue  # passado alem da janela: nao renderiza
             if i > focus[1] + _ANIM_AHEAD_VERSES + _ANIM_AHEAD_EXTRA:
@@ -7462,8 +8240,16 @@ def _anim_ahead_worker() -> None:
                 _anim_ahead_prune()
                 if not _ANIM_AHEAD_STATE["pending"]:
                     return
+                _best = min(_ANIM_AHEAD_STATE["pending"],
+                            key=_anim_ahead_rank)
+                _foco_best = _ANIM_AHEAD_STATE.get("focus")
+                _best_protected = bool(
+                    _foco_best and _best[0] == _foco_best[0]
+                    and -1 <= _best[1] <= 2
+                    and _protected_active(_foco_best[1]))
                 _age = _board_age_s()
-                if _age is not None and _age > 6.0:
+                if _age is not None and _age > 6.0 \
+                        and not _best_protected:
                     # Poll parado pausa SEM apagar a fila: quando
                     # a placa voltar, atual/proximo continuam
                     # priorizados em vez de recomecar do zero.
@@ -7485,7 +8271,11 @@ def _anim_ahead_worker() -> None:
             # de CPU e famintar poll/download/telemetria. Atual,
             # proximo, intro e urgente nunca esperam.
             _foco = _ANIM_AHEAD_STATE.get("focus")
-            if (_foco and item[0] == _foco[0] and item[1] > _foco[1] + 2):
+            if (_foco and item[0] == _foco[0] and item[1] > _foco[1] + 2
+                    and not (-1 <= item[1] <= 2
+                             and _protected_active(_foco[1]))):
+                # Ritmo so p/ futuro comum: protegido sem pausa
+                # (com foco -1, o verso 2 nao paga mais os 200ms).
                 time.sleep(0.2)
             try:
                 _anim_render(item[0], item[1], fila_ms=_fila_ms)
@@ -7532,7 +8322,9 @@ def _anim_ahead(track_id: str, idx: int | None = None,
         focus = _ANIM_AHEAD_STATE["focus"]
         if focus and focus[0] == track_id and focus[1] >= 0:
             for _j in [j for j in entry["bins"]
-                       if j < focus[1] - _ANIM_BEHIND_VERSES]:
+                       if j < focus[1] - _ANIM_BEHIND_VERSES
+                       and not (-1 <= j <= 2
+                                and _protected_active(focus[1]))]:
                 del entry["bins"][_j]  # 0.9.143 mantem janela atras
         n = len(entry["lines"])
         if focus[0] == track_id:
@@ -7540,11 +8332,18 @@ def _anim_ahead(track_id: str, idx: int | None = None,
             _base = max(f, 0)
             _base_ms = (int(entry["lines"][_base][0])
                         if _base < len(entry["lines"]) else 0)
-            window = ([-1] if f == -1 else []) + [
+            # 0.9.160: protegidos entram na janela mesmo com
+            # foco >= 0 (antes a janela comecava no foco e o
+            # comeco so entrava via urgent). Max. 4 renders por
+            # troca/replay; substituem o futuro distante no
+            # rank, nao somam worker nem janela (atual+8/30s).
+            _protected = ([-1] + [j for j in (0, 1, 2) if j < n]
+                          if _protected_active(f) else [])
+            window = list(dict.fromkeys(_protected + [
                 j for j in range(_base, _base + _ANIM_AHEAD_VERSES + 1)
                 if j < n and (j <= _base + 1 or
                               int(entry["lines"][j][0]) <=
-                              _base_ms + _ANIM_AHEAD_HORIZON_MS)]
+                              _base_ms + _ANIM_AHEAD_HORIZON_MS)]))
             for j in window:
                 if (j == -1 or 0 <= j < n) and j not in entry["bins"] \
                         and j not in entry["rendering"] \
@@ -7554,6 +8353,8 @@ def _anim_ahead(track_id: str, idx: int | None = None,
                         (track_id, j), time.time())
         if urgent is not None and (urgent == -1 or 0 <= urgent < n) \
                 and (urgent == -1 or focus[0] != track_id
+                     or (-1 <= urgent <= 2
+                         and _protected_active(focus[1]))
                      or focus[1] - _ANIM_BEHIND_VERSES <= urgent
                      <= focus[1] + _ANIM_AHEAD_VERSES) \
                 and urgent not in entry["bins"] \
@@ -7596,7 +8397,19 @@ def _anim_ahead_status() -> dict[str, Any]:
                 window = len(idxs)
                 ready = sum(1 for j in idxs if j in entry["bins"])
         _age = _board_age_s()
+        _protected_ready = []
+        _ready_at = {}
+        if focus:
+            _entry = _ANIM_CACHE.get(focus[0])
+            if _entry:
+                _protected_ready = [j for j in (-1, 0, 1, 2)
+                                    if j in _entry.get("bins", {})]
+                _ready_at = dict(_entry.get("ready_at") or {})
         return {"verses": _ANIM_AHEAD_VERSES, "focus": focus[1] if focus else None,
+                "protected_active": bool(
+                    focus and _protected_active(focus[1])),
+                "protected_ready": _protected_ready,
+                "ready_at": _ready_at,
                 "ready": ready, "window": window,
                 "pending": pending, "workers": workers,
                 "board_age_s": (round(_age, 1) if _age is not None else None),
@@ -7645,11 +8458,99 @@ def _anim_cached(track_id: str, i: int) -> bytes | None:
                 _ESTILO_BIN_CACHE.pop(key, None)
                 _ESTILO_BIN_CACHE[key] = hit
                 entry["bins"][i] = hit
+                _ready_at_note_locked(entry, i)
                 return hit
         if i >= 0 and _f and _f[0] == track_id \
                 and i < _f[1] - _ANIM_BEHIND_VERSES:
             return None  # passado sem cache: nao renderiza a toa
         return None
+
+# 0.9.160 pacote intro+primeiros, protocolo exato do teste:
+# header 16B magic IVZP, u8 version=1, u8 count=4, u16
+# reserved=0, u32le total_len, u32 reserved=0; entries dos
+# indices -1,0,1,2, cada entry 20B index i32le, start_ms
+# i32le, length u32le, crc32 u32le, reserved u32=0, seguido
+# do bin individual byte a byte identico. Overhead 96B.
+# Max. 98.304B (teto de download da placa). 200/ready so com
+# os 4 bins ready/cached; incompleto = ready False, indices
+# [-1,0,1,2], bytes 0 (fallback individual serve).
+_INTRO_PACK_MAX_BYTES = 98304
+_INTRO_PACK_INDICES = (-1, 0, 1, 2)
+
+
+def _intro_pack_snapshot(track_id, lines=None, build=False):
+    """Estado (e opcionalmente bytes) do pacote, sem render.
+
+    So le entry["bins"] e o cache global de bins ja prontos;
+    nunca renderiza inline nem espera worker. Com build=True,
+    bin vindo do cache global e promovido p/ entry igual ao
+    _anim_cached. Coleta atomica sob _ANIM_LOCK: entry, linhas
+    (start_ms) e bins sao da mesma geracao, sem misturar tema.
+    """
+    with _ANIM_LOCK:
+        entry = _ANIM_CACHE.get(track_id)
+        entry_lines = list(entry.get("lines") or []) if entry else []
+        # Protocolo fixo count=4: indices sempre -1,0,1,2,
+        # mesmo incompleto/sem letra (frame e 404 iguais).
+        indices = list(_INTRO_PACK_INDICES)
+        bins = {}
+        missing = []
+        for i in indices:
+            data = None
+            if entry:
+                data = (entry.get("bins") or {}).get(i)
+                if not data and entry.get("teste_a") \
+                        and entry.get("teste_a_theme"):
+                    _key = _estilo_bin_key(entry, i)
+                    data = _ESTILO_BIN_CACHE.get(_key)
+                    if data and build:
+                        _ESTILO_BIN_CACHE.pop(_key, None)
+                        _ESTILO_BIN_CACHE[_key] = data  # LRU real
+                        entry["bins"][i] = data
+                        _ready_at_note_locked(entry, i)
+            if data:
+                bins[i] = data
+            else:
+                missing.append(i)
+        total = (16 + sum(20 + len(bins[i]) for i in indices)
+                 if not missing else None)
+        too_large = bool(total is not None
+                         and total > _INTRO_PACK_MAX_BYTES)
+        # start_ms dos versos 0-2 exige as 3 primeiras linhas.
+        ready = bool(len(entry_lines) >= 3 and not missing
+                     and not too_large)
+        state = {"indices": indices, "missing": missing,
+                 "ready": ready,
+                 "bytes": total if ready else 0,
+                 "total_len": total, "too_large": too_large,
+                 "lyrics_known": bool(entry_lines)}
+        if build and ready:
+            parts = [struct.pack("<4sBBHII", b"IVZP", 1,
+                                 4, 0, total, 0)]
+            for i in indices:
+                data = bins[i]
+                start_ms = 0 if i == -1 else int(entry_lines[i][0])
+                parts.append(struct.pack(
+                    "<iiIII", i, start_ms, len(data),
+                    zlib.crc32(data) & 0xFFFFFFFF, 0))
+                parts.append(data)
+            packed = b"".join(parts)
+            if len(packed) == total:
+                state["data"] = packed
+            else:  # nao deveria acontecer; nunca serve torto
+                state["ready"] = False
+                state["bytes"] = 0
+        return state
+
+
+def _intro_pack_field(track_id, lines):
+    """Campo aditivo do quadro Spotify; placa antiga ignora."""
+    st = _intro_pack_snapshot(track_id, lines=lines)
+    return {"url": "/anim/" + urllib.parse.quote(track_id, safe="")
+            + "/intro-pack.bin",
+            "ready": st["ready"], "indices": st["indices"],
+            "bytes": st["bytes"]}
+
 
 def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
     """anim/next_anim/intro_anim e queue[].anim: index (-1=intro), start_ms
@@ -7743,7 +8644,9 @@ def _intro_until_ms(intro_key: str, progress: int,
         _SPOTIFY["intro_key"] = intro_key
         if int(progress) > 12000 and int(progress) >= int(first_start_ms or 0):
             _SPOTIFY["intro_until_ms"] = int(progress)  # 0.9.139 sem titulo no meio
+            _SPOTIFY["intro_armed"] = False
         else:
+            _SPOTIFY["intro_armed"] = True
             _SPOTIFY["intro_until_ms"] = max(
                 int(first_start_ms or 0), int(progress) + INTRO_HOLD_MS)
     _SPOTIFY["last_progress_ms"] = int(progress)
@@ -7913,6 +8816,9 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                     else: break
                 _anim_setup(_tid, lines, str(_st.get('title') or ''),
                             str(_st.get('artist') or ''),
+                            detected_at=_fetch_t0,
+                            lyrics_fetch_ms=int(
+                                (time.time() - _fetch_t0) * 1000),
                             genres=_genres,
                             energy=_feats.get("energy"),
                             bpm=_feats.get("bpm"),
@@ -8112,6 +9018,9 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
             "translation": translation,
             "next_translation": next_translation,
             "progress_ms": progress,
+            "intro_until_ms": intro_until,
+            "intro_expires_ms": intro_until + 2000,
+            "retry_policy": _retry_policy_frame(),
             "duration_ms": int(state.get("duration_ms") or 0),
             "lyrics_count": len(lines),
             "next_in_ms": next_in_ms,
@@ -8125,6 +9034,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                 real_idx if forced_intro else idx + 1),
             "intro_anim": (_anim_field(track_id, lines, -1)
                            if idx < 0 or forced_intro else None),
+            "intro_pack": _intro_pack_field(track_id, lines),
             "palette": _anim_palette(track_id, str(state["title"]),
                                      str(state.get("artist") or ""), idx)}
 
@@ -8205,21 +9115,42 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.159"
+    server_version = "Ivazildo/0.9.160"
     timeout = 15
 
-    def _send_all(self, data: bytes) -> bool:
-        """0.9.158: write conferido em loop. Antes o retorno era
-        ignorado e sent_ok contava ate write parcial (servidor ok,
-        placa truncado, write_errors=0)."""
+    def _send_all(self, data: bytes) -> int:
+        """Write conferido em loop; retorna bytes escritos.
+
+        Em excecao, anexa bytes_escritos (parcial) e fase_write
+        (corpo|flush) a excecao, p/ o ledger registrar quanto
+        saiu ate a borda antes da falha."""
         view = memoryview(data)
-        while view:
-            n = self.wfile.write(view)
-            if not n:
-                raise ConnectionResetError("write retornou 0")
-            view = view[n:]
-        self.wfile.flush()
-        return True
+        written = 0
+        try:
+            while view:
+                n = self.wfile.write(view)
+                if not n:
+                    raise ConnectionResetError("write retornou 0")
+                written += n
+                view = view[n:]
+        except BaseException as exc:  # noqa: BLE001
+            exc.bytes_escritos = written
+            exc.fase_write = "corpo"
+            raise
+        try:
+            self.wfile.flush()
+        except BaseException as exc:  # noqa: BLE001
+            exc.bytes_escritos = written
+            exc.fase_write = "flush"
+            raise
+        return written
+
+    def handle_one_request(self):
+        # Seq da requisicao nesta conexao do servidor (borda do
+        # Render -> app). Nao e o reuso TLS da placa: esse vem
+        # na telemetria (conn_reused/board_conn_id/seq).
+        self._conn_req_seq = getattr(self, "_conn_req_seq", 0) + 1
+        return super().handle_one_request()
 
     def send_response(self, code, message=None):
         self._last_status = code
@@ -8232,7 +9163,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         with _HTTP_LOCK:
             _HTTP_STATS["handle_errors"] += 1
         _http_note("handle_error", None,
-                   detalhe=str(client_address))
+                   detalhe=f"{client_address} "
+                           f"path={getattr(self, 'path', None)}")
 
     def do_HEAD(self):  # noqa: N802
         # 0.9.158: sem HEAD o 501 com corpo dessincronizava a
@@ -8248,6 +9180,10 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
+        with _HTTP_LOCK:
+            _HTTP_STATS["conn_seq"] += 1
+            self._conn_id = _HTTP_STATS["conn_seq"]
+        self._conn_req_seq = 0
         try:
             self.connection.settimeout(15)
             import socket as _sock
@@ -8502,10 +9438,12 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "last_poll_ok_age_ms": _pint("pa", -1, 10000000),
                     "display_heartbeat_age_ms": _pint("dh", -1, 10000000),
                     "download_heartbeat_age_ms": _pint("lh", -1, 10000000),
-                    "spotify_active": bool(_pint("sa", 0, 1)),
+                    "spotify_active": (bool(_pint("sa", 0, 1))
+                                       if params.get("sa") else None),
                     "boot_count": _pint("bc", 0, 1000000),
                     "recovery_failures": _pint("rf", 0, 1000000),
-                    "recovery_disabled": bool(_pint("rd", 0, 1)),
+                    "recovery_disabled": (bool(_pint("rd", 0, 1))
+                                          if params.get("rd") else None),
                     "poll_stack_free": _pint("sp", -1, 1048576),
                     "ticker_stack_free": _pint("st", -1, 1048576),
                     "telemetry_stack_free": _pint("se", -1, 1048576),
@@ -8599,31 +9537,40 @@ class HealthHandler(BaseHTTPRequestHandler):
             _HTTP_STATS["anim_em_voo"] += 1
             _HTTP_STATS["req_seq"] += 1
             _req_id = _HTTP_STATS["req_seq"]
+        self._anim_req_id = _req_id
+        self._anim_ledger_done = False
         try:
-            self._anim_inner(rest)
+            self._anim_inner(rest, _req_id)
         except (BrokenPipeError, ConnectionResetError, TimeoutError,
-                OSError):
+                OSError) as exc:
             self.close_connection = True
             with _HTTP_LOCK:
                 _HTTP_STATS["anim_excecoes"] += 1
             _http_note("anim", getattr(self, "_last_status", None),
                        ms=int((time.time() - _t0) * 1000),
-                       detalhe=f"req{_req_id} write_erro {rest}")
+                       detalhe=f"req{_req_id} write_erro {rest} "
+                               f"{type(exc).__name__}")
         except Exception:  # noqa: BLE001
             log.exception("anim falhou")
-            with _HTTP_LOCK:
-                _HTTP_STATS["anim_excecoes"] += 1
             try:
-                _anim_stats_note(404, None)
+                body = b"0"
                 self.send_response(404)
                 self.send_header("Content-Length", "1")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Anim-Reason", "server-error")
+                self.send_header("X-Anim-Req", str(_req_id))
+                self.send_header("X-Anim-Retry-After-Ms", "500")
+                self.send_header("X-Anim-Max-Attempts", "3")
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
-                self._send_all(b"0")
+                self._send_all(body)
             except OSError:
                 self.close_connection = True
+                with _HTTP_LOCK:
+                    _HTTP_STATS["anim_excecoes"] += 1
+                _anim_stats_note(404, None, 1, contar_status=False)
+            else:
+                _anim_stats_note(404, None, 1)
             _http_note("anim", 404,
                        ms=int((time.time() - _t0) * 1000),
                        detalhe=f"req{_req_id} excecao {rest}")
@@ -8635,39 +9582,353 @@ class HealthHandler(BaseHTTPRequestHandler):
             with _HTTP_LOCK:
                 _HTTP_STATS["anim_em_voo"] -= 1
 
-    def _anim_inner(self, rest: str) -> None:
+    def _anim_inner(self, rest: str, req_id: int) -> None:
         _board_seen("anim")
         _anim_t0 = time.time()
-        # 0.9.45: quadros kin_render do servidor (KIN1 160x120, placa amplia
-        # 2x), so cache; i=-1 e a intro (/anim/<track>/-1.bin).
+        with _PERF_LOCK:
+            _poll_last = copy.deepcopy(
+                _PERF.get("poll_status_last")
+                or _PERF.get("last_state") or {})
+        _headers = getattr(self, "headers", {}) or {}
+        st = {
+            "req_id": req_id, "epoch_inicio": _anim_t0,
+            "epoch_fim": None,
+            "at": now_local().astimezone(TZ).strftime(
+                "%d/%m %H:%M:%S.%f")[:-3],
+            "track_id": None, "index": None, "status": None,
+            "motivo": None, "bytes_esperados": None,
+            "bytes_escritos_app": 0, "header_ms": None,
+            "body_write_ms": None, "handler_ms": None,
+            "cache_hit": False, "cache_motivo": None,
+            "conn_id": getattr(self, "_conn_id", None),
+            "conn_req_seq": getattr(self, "_conn_req_seq", None),
+            "conn_origem": "borda_render",
+            "keepalive_pedido": _cap_str(
+                _headers.get("Connection"), 32),
+            "close_connection_antes": bool(
+                getattr(self, "close_connection", False)),
+            "close_connection_depois": None,
+            "http_version": getattr(self, "request_version", None),
+            "if_none_match": bool(_headers.get("If-None-Match")),
+            "user_agent": _cap_str(_headers.get("User-Agent"), 64),
+            "write_erro": None, "attempt_board": None,
+            "falhas_registradas": 0, "retry_excedido": False,
+            "retry_after_ms_header": None,
+            "max_attempts_header": None,
+            "delta_desde_falha_ms": None,
+            "current_ultimo_poll": _poll_last.get("current_index"),
+            "drawn_ultimo_poll": _poll_last.get(
+                "display_drawn_index"),
+            "queue_ultimo_poll": _poll_last.get("queue_size"),
+            "heap_ultimo_poll": _poll_last.get("heap_internal_free"),
+            "heap_maior_bloco_ultimo_poll": _poll_last.get(
+                "heap_internal_largest"),
+            "falha_correlacionada": False}
+        try:
+            self._anim_inner_run(rest, st, _anim_t0)
+        finally:
+            st["epoch_fim"] = time.time()
+            st["handler_ms"] = int((st["epoch_fim"] - _anim_t0) * 1000)
+            st["close_connection_depois"] = bool(
+                getattr(self, "close_connection", False))
+            with _PERF_LOCK:
+                _anim_attempt_note_locked(st)
+            self._anim_ledger_done = True
+
+    def _anim_inner_run(self, rest: str, st: dict,
+                        _anim_t0: float) -> None:
+        req_id = st["req_id"]
+
+        def _note_attempt(track_id, i):
+            # Tentativa da placa p/ este verso + politica. Teto
+            # de 3: 4o pedido apos 3 falhas registradas (sem
+            # sucesso no meio, que zera) = retry_excedido. O
+            # bin pronto e servido mesmo assim, sem delay/429.
+            now = time.time()
+            with _PERF_LOCK:
+                ent = _board_failure_entry_locked(track_id, i)
+                falhas = int(ent["count"]) if ent else 0
+                key = (str(track_id or ""), i)
+                send = _PERF["anim_send_counts"].get(key)
+                if send and now - (send.get("last_epoch") or 0) > 120:
+                    send = None
+                attempt = int(send["count"]) + 1 if send else 1
+                _PERF["anim_send_counts"].pop(key, None)
+                _PERF["anim_send_counts"][key] = {
+                    "count": attempt, "last_epoch": now,
+                    "last_req_id": req_id}
+                while len(_PERF["anim_send_counts"]) > 400:
+                    _PERF["anim_send_counts"].pop(
+                        next(iter(_PERF["anim_send_counts"])))
+            st["attempt_board"] = attempt
+            st["falhas_registradas"] = falhas
+            st["retry_excedido"] = bool(falhas >= 3)
+            if ent and ent.get("last_epoch"):
+                st["delta_desde_falha_ms"] = int(
+                    (now - ent["last_epoch"]) * 1000)
+            return falhas
+
+        def _send(status, body, extra_headers, motivo,
+                  cache_hit=False, cache_motivo=None):
+            i = st["index"]
+            falhas = st["falhas_registradas"] or 0
+            pol = _retry_policy_for_index(i)
+            retry_ms = _retry_after_ms_for(i, falhas, status)
+            st.update({"status": status, "motivo": motivo,
+                       "bytes_esperados": len(body),
+                       "cache_hit": bool(cache_hit),
+                       "cache_motivo": cache_motivo or motivo,
+                       "retry_after_ms_header": retry_ms,
+                       "max_attempts_header": pol["max_attempts"]})
+            if status == 200:
+                # Decisao contada antes do write (equacao do
+                # corpo); sent_ok so apos o corpo inteiro.
+                _anim_stats_note(200, i, len(body))
+                with _ANIM_LOCK:
+                    _ANIM_STATS["em_voo_200"] += 1
+            _th = time.time()
+            try:
+                self.send_response(status)
+                for k, v in extra_headers:
+                    self.send_header(k, v)
+                self.send_header("X-Anim-Req", str(req_id))
+                self.send_header("X-Anim-Retry-After-Ms",
+                                 str(retry_ms))
+                self.send_header("X-Anim-Max-Attempts",
+                                 str(pol["max_attempts"]))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+            except OSError as exc:
+                st["header_ms"] = int((time.time() - _th) * 1000)
+                st["body_write_ms"] = 0
+                st["write_erro"] = {
+                    "fase": "header", "tipo": type(exc).__name__,
+                    "errno": getattr(exc, "errno", None),
+                    "msg": _cap_str(str(exc), 128)}
+                self.close_connection = True
+                if status == 200:
+                    with _ANIM_LOCK:
+                        _ANIM_STATS["write_errors"] += 1
+                        _ANIM_STATS["em_voo_200"] -= 1
+                else:
+                    with _ANIM_LOCK:
+                        _ANIM_STATS[f"write_errors_{status}"] += 1
+                    with _HTTP_LOCK:
+                        _HTTP_STATS["anim_excecoes"] += 1
+                    _anim_stats_note(status, i, len(body),
+                                     contar_status=False)
+                _log_event("quadro-truncado-servidor",
+                           f"req={req_id} verso {i} "
+                           f"[{st['track_id']}] status={status} "
+                           f"header write falhou "
+                           f"{type(exc).__name__}")
+                return False
+            st["header_ms"] = int((time.time() - _th) * 1000)
+            if body:
+                _tb = time.time()
+                try:
+                    written = self._send_all(body)
+                except OSError as exc:
+                    st["body_write_ms"] = int(
+                        (time.time() - _tb) * 1000)
+                    st["bytes_escritos_app"] = int(
+                        getattr(exc, "bytes_escritos", 0) or 0)
+                    st["write_erro"] = {
+                        "fase": getattr(exc, "fase_write", "corpo"),
+                        "tipo": type(exc).__name__,
+                        "errno": getattr(exc, "errno", None),
+                        "msg": _cap_str(str(exc), 128)}
+                    self.close_connection = True
+                    if status == 200:
+                        with _ANIM_LOCK:
+                            _ANIM_STATS["write_errors"] += 1
+                            _ANIM_STATS["em_voo_200"] -= 1
+                    else:
+                        with _ANIM_LOCK:
+                            _ANIM_STATS[f"write_errors_{status}"] += 1
+                        with _HTTP_LOCK:
+                            _HTTP_STATS["anim_excecoes"] += 1
+                        _anim_stats_note(status, i, len(body),
+                                         contar_status=False)
+                    _log_event(
+                        "quadro-truncado-servidor",
+                        f"req={req_id} verso {i} [{st['track_id']}] "
+                        f"status={status} esperado={len(body)} "
+                        f"escritos_app={st['bytes_escritos_app']} "
+                        f"fase={st['write_erro']['fase']} "
+                        f"write falhou {type(exc).__name__} "
+                        f"errno={getattr(exc, 'errno', None)}")
+                    return False
+                st["body_write_ms"] = int((time.time() - _tb) * 1000)
+                st["bytes_escritos_app"] = int(written)
+            else:
+                st["body_write_ms"] = 0
+                st["bytes_escritos_app"] = 0
+            if status == 200:
+                with _ANIM_LOCK:
+                    _ANIM_STATS["sent_ok"] += 1
+                    _ANIM_STATS["bytes_sent"] += len(body)
+                    _ANIM_STATS["em_voo_200"] -= 1
+            else:
+                # 404/304 contam so apos write ok.
+                _anim_stats_note(status, i, len(body))
+            return True
+
+        # 0.9.45: quadros do servidor, so cache; i=-1 e a intro
+        # (/anim/<track>/-1.bin). Nunca renderiza inline.
         try:
             track_q, file_q = rest.rsplit("/", 1)
             track_id = urllib.parse.unquote(track_q)
-            i = int(file_q.removesuffix(".bin"))
+            # Pacote intro+primeiros: index -100 no ledger.
+            i = (-100 if file_q == "intro-pack.bin"
+                 else int(file_q.removesuffix(".bin")))
         except Exception:  # noqa: BLE001
-            _anim_stats_note(404, None)
-            self.send_response(404); self.send_header("Content-Length","1"); self.send_header("Cache-Control","no-store"); self.send_header("X-Anim-Reason","bad-path"); self.send_header("Connection","keep-alive"); self.end_headers(); self._send_all(b"0"); return
+            _send(404, b"0",
+                  [("Content-Length", "1"),
+                   ("Cache-Control", "no-store"),
+                   ("X-Anim-Reason", "bad-path")],
+                  "bad_path")
+            return
+        st["track_id"] = track_id
+        st["index"] = i
+        _note_attempt(track_id, i)
+        if i == -100:
+            # Pacote intro+primeiros IVZP v1. Ledger index=-100
+            # motivo=intro_pack nos dois desfechos; _send cuida
+            # de X-Anim-Req/retry/max3, equacao do corpo, conn
+            # seq (st) e write erro. Nunca renderiza inline.
+            if track_id != _SPOTIFY.get("lyrics_track_id"):
+                _log_event("troca-descartado",
+                           f"req={req_id} intro_pack [{track_id}] "
+                           "descartado; atual "
+                           f"[{_SPOTIFY.get('lyrics_track_id') or '-'}]")
+                st.update({"intro_pack_indices": [-1, 0, 1, 2],
+                           "intro_pack_missing": [-1, 0, 1, 2],
+                           "intro_pack_bytes": 0,
+                           "intro_pack_ready": False})
+                _send(404, b"0",
+                      [("Content-Length", "1"),
+                       ("Cache-Control", "no-store"),
+                       ("X-Anim-Reason",
+                        "intro-pack-track-mismatch"),
+                       ("Retry-After", "1")],
+                      "intro_pack",
+                      cache_motivo="intro_pack_faixa_antiga")
+                return
+            with _ANIM_LOCK:
+                _has_entry = track_id in _ANIM_CACHE
+            if (not _has_entry and _teste_a_track()
+                    and _SPOTIFY.get("lyrics_lines_track_id")
+                    == track_id
+                    and _SPOTIFY.get("lyrics_lines")):
+                # Mesma recuperacao do bin individual: setup
+                # enfileira no worker, nao renderiza aqui.
+                _anim_setup(
+                    track_id, _SPOTIFY["lyrics_lines"],
+                    str((_SPOTIFY.get("now") or "").split(" — ")[0]),
+                    "", focus_idx=-1,
+                    analysis_lines=_SPOTIFY["lyrics_lines"],
+                    log_unmatched=False)
+            _pack = _intro_pack_snapshot(track_id, build=True)
+            st.update({"intro_pack_indices": _pack["indices"],
+                       "intro_pack_missing": _pack["missing"],
+                       "intro_pack_bytes": _pack["bytes"],
+                       "intro_pack_ready": _pack["ready"]})
+            if not _pack["ready"] or not _pack.get("data"):
+                if not _pack["too_large"]:
+                    # Protegidos no worker unico (rank apos
+                    # atual/proximo, dedupe pending/inflight/
+                    # bins): sem saturar e sem render inline.
+                    # Janela expirada + foco>2: urgent passado
+                    # nao entra no _anim_ahead.
+                    _anim_ahead(
+                        track_id,
+                        urgent=(_pack["missing"][0]
+                                if _pack["missing"] else -1))
+                _reason = ("intro-pack-too-large"
+                           if _pack["too_large"] else
+                           "intro-pack-incomplete"
+                           if _pack["lyrics_known"] else
+                           "intro-pack-no-lyrics")
+                _log_event(
+                    "quadro-descartado",
+                    f"req={req_id} intro_pack [{track_id}] 404 "
+                    f"motivo=intro_pack indices={_pack['indices']} "
+                    f"faltando={_pack['missing']} "
+                    f"total_len={_pack['total_len']} "
+                    f"max={_INTRO_PACK_MAX_BYTES} | "
+                    f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
+                _send(404, b"0",
+                      [("Content-Length", "1"),
+                       ("Cache-Control", "no-store"),
+                       ("X-Anim-Reason", _reason),
+                       ("Retry-After", "1")],
+                      "intro_pack",
+                      cache_motivo="intro_pack_incompleto")
+                return
+            data = _pack["data"]
+            with _PERF_LOCK:
+                _sk = (track_id, i)
+                _prev_send = _PERF["sends"].get(_sk)
+                _fail = _board_failure_entry_locked(track_id, i)
+                _fail_epoch = _fail.get("last_epoch") if _fail else None
+                _retry = bool(_prev_send and _fail_epoch and
+                              _fail_epoch > _prev_send and
+                              time.time() - _prev_send < 120)
+                _dup = bool(_prev_send and not _retry and
+                            time.time() - _prev_send < 30)
+                if _dup:
+                    _PERF["duplicate_sends"] += 1
+                elif _retry:
+                    _PERF["retry_sends"] += 1
+                _PERF["sends"].pop(_sk, None)
+                _PERF["sends"][_sk] = time.time()
+                if len(_PERF["sends"]) > 400:
+                    _PERF["sends"].pop(next(iter(_PERF["sends"])))
+            st["duplicado"] = _dup
+            st["retry_legitimo"] = _retry
+            _ok_send = _send(
+                200, data,
+                [("Content-Type", "application/octet-stream"),
+                 ("Content-Length", str(len(data))),
+                 ("Cache-Control", "no-store"),
+                 ("Accept-Ranges", "none")],
+                "intro_pack", cache_hit=True,
+                cache_motivo="intro_pack_pronto")
+            if _ok_send:
+                _log_event(
+                    "quadro-enviado",
+                    f"req={req_id} intro_pack [{track_id}] "
+                    f"indices={_pack['indices']} {len(data)} bytes "
+                    f"escritos_app={st['bytes_escritos_app']} "
+                    f"header_ms={st['header_ms']} "
+                    f"body_write_ms={st['body_write_ms']} "
+                    f"conn_servidor={st['conn_id']}/"
+                    f"{st['conn_req_seq']} "
+                    f"attempt_board={st['attempt_board']}"
+                    f"{' DUPLICADO' if _dup else ''}"
+                    f"{' RETRY-LEGITIMO' if _retry else ''}"
+                    f"{' RETRY-EXCEDIDO' if st['retry_excedido'] else ''} | "
+                    "sent_ok=borda do Render, nao prova placa | "
+                    f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
+            return
         if i < -1:
-            # Pedido invalido (v132 logou -2): 404 rapido, sem
-            # acordar setup/worker e sem deslocar o foco.
             with _PERF_LOCK:
                 _PERF["pedidos_indice_invalido"] += 1
-            _anim_stats_note(404, i)
             _log_event("quadro-descartado",
-                       f"verso {i} [{track_id}] indice invalido "
-                       "(menor que -1); nenhum render pedido")
-            self.send_response(404)
-            self.send_header("Content-Length", "1")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Anim-Reason", "invalid-index")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers(); self._send_all(b"0"); return
+                       f"req={req_id} verso {i} [{track_id}] indice "
+                       "invalido (menor que -1); nenhum render pedido")
+            _send(404, b"0",
+                  [("Content-Length", "1"),
+                   ("Cache-Control", "no-store"),
+                   ("X-Anim-Reason", "invalid-index")],
+                  "invalido")
+            return
         data = _anim_cached(track_id, i)
         if (not data and _teste_a_track()
                 and track_id == _SPOTIFY.get("lyrics_track_id")
                 and _SPOTIFY.get("lyrics_lines_track_id") == track_id
                 and _SPOTIFY.get("lyrics_lines")):
-            # 0.9.150: pedido da placa tambem acorda o setup.
             _lines = _SPOTIFY["lyrics_lines"]
             with _ANIM_LOCK:
                 _ok = bool(_ANIM_CACHE.get(track_id) and
@@ -8679,57 +9940,51 @@ class HealthHandler(BaseHTTPRequestHandler):
                             log_unmatched=False)
             data = _anim_cached(track_id, i)
         if not data:
-            # 0.9.90: NUNCA renderiza inline nem segura a conexao.
-            # Render KIN3 no Render free pode passar do timeout da
-            # placa (2,5s): ela fechava, tentava de novo e a fila de
-            # download travava no 1o job (so a paleta mudava).
-            # 404 rapido + worker urgente; placa repete em 500ms e
-            # pega o .bin pronto do cache.
             _anim_ahead(track_id, urgent=i)
-        if not data:
-            _anim_stats_note(404, i)
             _st_ahead = _anim_ahead_status()
+            _focus = _st_ahead.get("focus")
+            _motivo = ("passado_sem_cache"
+                       if (_focus is not None and i >= 0
+                           and i < _focus - _ANIM_BEHIND_VERSES
+                           and not (i <= 2
+                                    and _protected_active(_focus)))
+                       else "renderizando")
             _log_event("quadro-descartado",
-                       f"verso {i} [{track_id}] 404 "
-                       "(nao pronto ou verso passado) | "
-                       f"foco={_st_ahead['focus']} "
+                       f"req={req_id} verso {i} [{track_id}] 404 "
+                       f"motivo={_motivo} | foco={_focus} "
                        f"prontos={_st_ahead['ready']}/{_st_ahead['window']} "
+                       f"protegidos_prontos="
+                       f"{_st_ahead.get('protected_ready')} "
                        f"fila={_st_ahead['pending']} "
-                       f"workers={_st_ahead['workers']} "
-                       f"render_medio_ms={_ANIM_STATS.get('render_avg_ms')} "
-                       f"render_max_ms={_ANIM_STATS.get('render_max_ms')} | "
+                       f"workers={_st_ahead['workers']} | "
                        f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
-            # 0.9.151: corpo de 1 byte. Com Content-Length: 0 o
-            # HttpClient da placa nao marcava EOF e o ReadAll()
-            # do download segurava a fila por 4s em cada 404.
-            self.send_response(404)
-            self.send_header("Content-Length", "1")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Anim-Reason", "rendering-or-past")
-            self.send_header("Retry-After", "1")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers(); self._send_all(b"0"); return
+            # Corpo de 1 byte: Content-Length 0 nao marcava EOF
+            # no HttpClient da placa e segurava a fila.
+            _send(404, b"0",
+                  [("Content-Length", "1"),
+                   ("Cache-Control", "no-store"),
+                   ("X-Anim-Reason", "rendering-or-past"),
+                   ("Retry-After", "1")],
+                  _motivo)
+            return
         _etag = '"' + hashlib.sha256(data).hexdigest() + '"'
         _inm = ((getattr(self, "headers", {}) or {})
                 .get("If-None-Match") or "").strip()
         if _inm and (_inm == "*" or _etag in [
                 t.strip().removeprefix("W/") for t in _inm.split(",")]):
-            # 0.9.158: 304 conta em requests e sai SEM
-            # Content-Length: 0 (RFC: se presente, e o do 200).
-            _anim_stats_note(304, i, len(data))
-            self.send_response(304)
-            self.send_header("ETag", _etag)
-            self.send_header("Cache-Control", "private, max-age=3600")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
+            _send(304, b"",
+                  [("ETag", _etag),
+                   ("Cache-Control", "private, max-age=3600")],
+                  "etag_304", cache_hit=True,
+                  cache_motivo="etag_304")
             return
-        _anim_stats_note(200, i, len(data))
         with _PERF_LOCK:
             _sk = (track_id, i)
             _prev_send = _PERF["sends"].get(_sk)
-            _fail = _PERF["board_failures"].get(_sk)
-            _retry = bool(_prev_send and _fail and
-                          _fail[0] > _prev_send and
+            _fail = _board_failure_entry_locked(track_id, i)
+            _fail_epoch = _fail.get("last_epoch") if _fail else None
+            _retry = bool(_prev_send and _fail_epoch and
+                          _fail_epoch > _prev_send and
                           time.time() - _prev_send < 120)
             _dup = bool(_prev_send and not _retry and
                         time.time() - _prev_send < 30)
@@ -8741,36 +9996,32 @@ class HealthHandler(BaseHTTPRequestHandler):
             _PERF["sends"][_sk] = time.time()
             if len(_PERF["sends"]) > 400:
                 _PERF["sends"].pop(next(iter(_PERF["sends"])))
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "private, max-age=3600")
-            self.send_header("ETag", _etag)
-            self.send_header("Accept-Ranges", "none")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            self._send_all(data)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError,
-                OSError) as exc:
-            # Truncado no servidor agora e visivel: antes
-            # frames_sent contava antes do write.
-            with _ANIM_LOCK:
-                _ANIM_STATS["write_errors"] += 1
-            self.close_connection = True
-            _log_event("quadro-truncado-servidor",
-                       f"verso {i} [{track_id}] {len(data)} bytes "
-                       f"write falhou {type(exc).__name__} | "
+        st["duplicado"] = _dup
+        st["retry_legitimo"] = _retry
+        _ok_send = _send(
+            200, data,
+            [("Content-Type", "application/octet-stream"),
+             ("Content-Length", str(len(data))),
+             ("Cache-Control", "private, max-age=3600"),
+             ("ETag", _etag),
+             ("Accept-Ranges", "none")],
+            "cache_pronto", cache_hit=True,
+            cache_motivo="cache_pronto")
+        if _ok_send:
+            _log_event("quadro-enviado",
+                       f"req={req_id} verso {i} [{track_id}] "
+                       f"{len(data)} bytes escritos_app="
+                       f"{st['bytes_escritos_app']} "
+                       f"header_ms={st['header_ms']} "
+                       f"body_write_ms={st['body_write_ms']} "
+                       f"conn_servidor={st['conn_id']}/"
+                       f"{st['conn_req_seq']} "
+                       f"attempt_board={st['attempt_board']}"
+                       f"{' DUPLICADO' if _dup else ''}"
+                       f"{' RETRY-LEGITIMO' if _retry else ''}"
+                       f"{' RETRY-EXCEDIDO' if st['retry_excedido'] else ''} | "
+                       "sent_ok=borda do Render, nao prova placa | "
                        f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
-            return
-        with _ANIM_LOCK:
-            _ANIM_STATS["sent_ok"] += 1
-            _ANIM_STATS["bytes_sent"] += len(data)
-        _log_event("quadro-enviado",
-                   f"verso {i} [{track_id}] {len(data)} bytes"
-                   f"{' DUPLICADO' if _dup else ''}"
-                   f"{' RETRY-LEGITIMO' if _retry else ''} | "
-                   f"tempo_ms={int((time.time() - _anim_t0) * 1000)}")
 
     def _diag_cmd(self, parsed) -> None:
         params = urllib.parse.parse_qs(parsed.query)
@@ -8837,7 +10088,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             + html.escape(json.dumps(_spotify_auth_diag(),
                                      ensure_ascii=False, indent=1))
             + "</pre>"
-            "<h3>TESTE A v138 — telemetria da placa (copie e mande "
+            "<h3>TESTE A v139 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
             "horario cantado; negativo = antes. lead_ms e a "
