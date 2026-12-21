@@ -55,7 +55,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.149"
+VERSION = "0.9.150"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -76,6 +76,11 @@ REMINDER_AUDIO_DIR = Path(os.getenv("REMINDER_AUDIO_DIR", Path(tempfile.gettempd
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(APP_NAME)
 STATE: dict[str, Any] = {"connected": False, "last_connect": None, "last_error": None, "tools_calls": 0}
+# 0.9.150: identidade do processo p/ provar reinicio sem adivinhar.
+# boot_id muda a cada processo novo; uptime volta a zero. Nenhum
+# segredo aqui.
+_PROCESS_STARTED_AT = time.time()
+_PROCESS_BOOT_ID = uuid.uuid4().hex[:12]
 
 
 def now_local() -> datetime:
@@ -2763,9 +2768,10 @@ SPOTIFY_PROGRESS_AGE_CAP_MS = 800
 # cada poll da placa (40/min, tranquilo no limite da Web API).
 SPOTIFY_STATE_CACHE_S = 1.2  # 0.9.107 ancora mais fresca
 _SPOTIFY_LOCK = threading.Lock()
+_SPOTIFY_REFRESH_ENV = os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip()
 _SPOTIFY: dict[str, Any] = {
     "access_token": "", "access_expires": 0.0,
-    "refresh_token": os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip(),
+    "refresh_token": _SPOTIFY_REFRESH_ENV,
     "oauth_state": "", "state_cache": None, "state_at": 0.0,
     "lyrics_track_id": "", "lyrics_lines": [],
     "lyrics_lines_track_id": "", "lyrics_fetching": "",
@@ -2773,13 +2779,70 @@ _SPOTIFY: dict[str, Any] = {
     "intro_key": "", "intro_until_ms": 0, "last_progress_ms": 0,
     "last_error": None, "connected": False, "now": None,
     "last_oauth_error": None, "last_oauth_at": None,
+    # 0.9.150 diagnostico seguro de autorizacao (nunca o valor):
+    "refresh_source": "env" if _SPOTIFY_REFRESH_ENV else "nenhuma",
+    "refresh_file_saved": None, "refresh_load_error": None,
+    "last_auth_at": None, "last_auth_refresh_received": None,
+    "last_auth_access_received": None, "last_auth_saved_file": None,
+    "last_auth_persistent_env": bool(_SPOTIFY_REFRESH_ENV),
+    "disconnect_reason": (None if _SPOTIFY_REFRESH_ENV else
+                          "sem_refresh_token_no_boot"),
+    "disconnect_at": None,
 }
 if not _SPOTIFY["refresh_token"]:
     try:
         _SPOTIFY["refresh_token"] = str(
             json.loads(SPOTIFY_TOKEN_FILE.read_text()).get("refresh_token") or "")
-    except Exception:  # noqa: BLE001
-        pass
+        if _SPOTIFY["refresh_token"]:
+            _SPOTIFY["refresh_source"] = "arquivo_efemero"
+            _SPOTIFY["disconnect_reason"] = None
+    except FileNotFoundError:
+        _SPOTIFY["refresh_load_error"] = "arquivo_ausente"
+    except Exception as exc:  # noqa: BLE001
+        _SPOTIFY["refresh_load_error"] = type(exc).__name__
+
+
+def _spotify_auth_diag() -> dict[str, Any]:
+    """Estado da autorizacao SEM expor token (so presenca/tamanho)."""
+    refresh = str(_SPOTIFY.get("refresh_token") or "")
+    access = str(_SPOTIFY.get("access_token") or "")
+    access_valid = bool(access and time.time() <
+                        float(_SPOTIFY.get("access_expires") or 0) - 5)
+    return {
+        "boot_id": _PROCESS_BOOT_ID,
+        "process_started_at": fmt_dt(datetime.fromtimestamp(
+            _PROCESS_STARTED_AT, TZ)),
+        "uptime_s": max(0, int(time.time() - _PROCESS_STARTED_AT)),
+        "connected": bool(refresh or access_valid),
+        "persistent_connected": bool(refresh),
+        "refresh_present": bool(refresh),
+        "refresh_len": len(refresh),
+        "refresh_source": _SPOTIFY.get("refresh_source"),
+        "refresh_env_present": bool(_SPOTIFY_REFRESH_ENV),
+        "refresh_file_saved": _SPOTIFY.get("refresh_file_saved"),
+        "refresh_load_error": _SPOTIFY.get("refresh_load_error"),
+        "access_present": bool(access),
+        "access_len": len(access),
+        "access_valid": access_valid,
+        "access_expires_in_s": max(0, int(
+            float(_SPOTIFY.get("access_expires") or 0) - time.time())),
+        "last_auth_at": _SPOTIFY.get("last_auth_at"),
+        "last_auth_refresh_received":
+            _SPOTIFY.get("last_auth_refresh_received"),
+        "last_auth_access_received":
+            _SPOTIFY.get("last_auth_access_received"),
+        "last_auth_saved_file": _SPOTIFY.get("last_auth_saved_file"),
+        "last_auth_persistent_env":
+            _SPOTIFY.get("last_auth_persistent_env"),
+        "disconnect_reason": _SPOTIFY.get("disconnect_reason"),
+        "disconnect_at": _SPOTIFY.get("disconnect_at"),
+    }
+
+
+def _spotify_mark_disconnected(reason: str) -> None:
+    _SPOTIFY["connected"] = False
+    _SPOTIFY["disconnect_reason"] = reason
+    _SPOTIFY["disconnect_at"] = fmt_dt()
 
 
 # v0.9.6 (Joao 17/12: "a letra ou adianta ou atrasa"): a constante unica
@@ -2881,13 +2944,27 @@ def _clock_progress(track_id: str, now: float) -> int | None:
     return int(c["progress"] + (now - c["at"]) * 1000.0)
 
 
-def _spotify_save_refresh(token: str) -> None:
+def _spotify_save_refresh(token: str, source: str = "callback") -> bool:
+    """Guarda em memoria + arquivo efemero; retorna se o arquivo salvou.
+
+    Arquivo no Render free NAO sobrevive a redeploy/reinicio de
+    instancia. Persistente de verdade = SPOTIFY_REFRESH_TOKEN no
+    Environment do Render (o app nao consegue escrever la).
+    """
     _SPOTIFY["refresh_token"] = token
+    _SPOTIFY["refresh_source"] = source
+    _SPOTIFY["disconnect_reason"] = None
+    _SPOTIFY["disconnect_at"] = None
     try:
         SPOTIFY_TOKEN_FILE.write_text(json.dumps({"refresh_token": token}))
         SPOTIFY_TOKEN_FILE.chmod(0o600)
-    except Exception:  # noqa: BLE001
+        _SPOTIFY["refresh_file_saved"] = True
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _SPOTIFY["refresh_file_saved"] = False
+        _SPOTIFY["refresh_load_error"] = f"save:{type(exc).__name__}"
         log.warning("nao consegui guardar o refresh token do Spotify em arquivo")
+        return False
 
 
 class SpotifyTokenError(Exception):
@@ -2938,8 +3015,17 @@ def _spotify_token_request(form: dict[str, str]) -> dict[str, Any]:
 
 
 def _spotify_access_token() -> str:
-    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET
-            and _SPOTIFY["refresh_token"]):
+    # 0.9.150: access_token valido vale mesmo sem refresh (era o bug:
+    # callback dizia sucesso, mas sem refresh o servico ignorava o
+    # access e respondia spotify_disconnected na hora).
+    if (_SPOTIFY["access_token"]
+            and time.time() < _SPOTIFY["access_expires"] - 5):
+        return str(_SPOTIFY["access_token"])
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        _spotify_mark_disconnected("credenciais_spotify_ausentes")
+        return ""
+    if not _SPOTIFY["refresh_token"]:
+        _spotify_mark_disconnected("sem_refresh_token_access_expirado")
         return ""
     with _SPOTIFY_LOCK:
         if _SPOTIFY["access_token"] and time.time() < _SPOTIFY["access_expires"] - 60:
@@ -2950,19 +3036,26 @@ def _spotify_access_token() -> str:
                 "refresh_token": str(_SPOTIFY["refresh_token"])})
         except SpotifyTokenError as exc:
             _SPOTIFY["last_error"] = f"refresh: {exc.safe()}"
-            _SPOTIFY["connected"] = False
+            _spotify_mark_disconnected(f"refresh_falhou:{exc.code}")
             log.warning("Spotify refresh falhou: %s", exc.safe())
             return ""
         except Exception as exc:  # noqa: BLE001
             _SPOTIFY["last_error"] = f"refresh: {type(exc).__name__}"
-            _SPOTIFY["connected"] = False
+            _spotify_mark_disconnected(
+                f"refresh_falhou:{type(exc).__name__}")
             log.warning("Spotify refresh falhou: %s", type(exc).__name__)
             return ""
         _SPOTIFY["access_token"] = str(tok.get("access_token") or "")
         _SPOTIFY["access_expires"] = time.time() + float(tok.get("expires_in") or 3600)
         if tok.get("refresh_token"):
-            _spotify_save_refresh(str(tok["refresh_token"]))
+            _spotify_save_refresh(str(tok["refresh_token"]),
+                                  source="refresh_rotacao")
         _SPOTIFY["connected"] = bool(_SPOTIFY["access_token"])
+        if _SPOTIFY["connected"]:
+            _SPOTIFY["disconnect_reason"] = None
+            _SPOTIFY["disconnect_at"] = None
+        else:
+            _spotify_mark_disconnected("refresh_sem_access_token")
         _SPOTIFY["last_error"] = None
         return str(_SPOTIFY["access_token"])
 
@@ -3085,6 +3178,8 @@ def _spotify_now_playing_locked() -> dict[str, Any] | None:
         _SPOTIFY["state_at"] = time.time()
         _clock_update(state, float(_SPOTIFY["state_at"]))
         _SPOTIFY["connected"] = True
+        _SPOTIFY["disconnect_reason"] = None
+        _SPOTIFY["disconnect_at"] = None
         _SPOTIFY["last_error"] = None
     if state.get("is_playing"):
         # Extrapola entre consultas: a placa recebe o progresso de
@@ -5148,7 +5243,7 @@ def _log_event(kind: str, detail: str) -> None:
         _EVENT_LOG.append({
             "at": now_local().astimezone(TZ).strftime("%d/%m %H:%M:%S"),
             "kind": kind, "detail": detail})
-        del _EVENT_LOG[:-1000]  # ultimos 1000 eventos em memoria
+        del _EVENT_LOG[:-400]  # 0.9.150: ultimos 400 eventos (memoria)
 
 
 def _anim_stats_note(status: int, index, nbytes=None) -> None:
@@ -5159,6 +5254,10 @@ def _anim_stats_note(status: int, index, nbytes=None) -> None:
         _ANIM_STATS["last_index"] = index
         _ANIM_STATS["last_at"] = fmt_dt()
         _ANIM_STATS["last_bytes"] = nbytes
+_ESTILO_ENV_EARLY = os.getenv("ESTILO_PALAVRA")
+if _ESTILO_ENV_EARLY is None:
+    _ESTILO_ENV_EARLY = os.getenv("TESTE_A", "1")
+_ESTILO_ENABLED_EARLY = _ESTILO_ENV_EARLY.strip().lower() not in ("0", "false", "off")
 try:
     import importlib.util as _ilu
     _kin_dir = Path(tempfile.gettempdir()) / "ivazildo_kin"
@@ -5172,11 +5271,18 @@ try:
         if not _fp.exists() or _fp.stat().st_size == 0:
             _fp.write_bytes(__import__("zlib").decompress(
                 base64.b64decode(_fb)))
-    _kin_src = _kin_dir / "kin_render.py"
-    _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
-    _spec = _ilu.spec_from_file_location("kin_render", _kin_src)
-    _KIN = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_KIN)
-    log.info("kin_render_v2 0.9.144 carregado (geracao varia por faixa+verso no neutro; /log com plano por verso; folha identica; lead +650)")
+    if _ESTILO_ENABLED_EARLY:
+        # 0.9.150: modo uma-palavra nao executa o kin_render antigo
+        # (fontes ja extraidas acima; rollback ESTILO_PALAVRA=0 +
+        # reinicio volta a carregar e a folha congelada e a mesma).
+        _KIN = None
+        log.info("0.9.150 estilo uma-palavra: kin_render antigo nao carregado (memoria/CPU)")
+    else:
+        _kin_src = _kin_dir / "kin_render.py"
+        _kin_src.write_bytes(__import__("zlib").decompress(base64.b64decode(_KIN_SRC_B64)))
+        _spec = _ilu.spec_from_file_location("kin_render", _kin_src)
+        _KIN = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_KIN)
+        log.info("kin_render_v2 0.9.144 carregado (geracao varia por faixa+verso no neutro; /log com plano por verso; folha identica; lead +650)")
 except Exception as _exc:  # noqa: BLE001
     import traceback as _tb
     _KIN_ERROR = "load: " + "".join(_tb.format_exception(_exc))[-1500:]
@@ -5314,7 +5420,10 @@ def _teste_a_choose_theme(lines, title="", artist="", genres=None,
             scores["festa_energia"] += 1
         elif e <= 0.35:
             scores["tristeza_chuva"] += 1
-            scores["saudade_noite"] += 1
+            # 0.9.150: era "saudade_noite" (tema inexistente) e o
+            # KeyError matava o fetch antes do _anim_setup quando a
+            # energia estimada vinha baixa -> renders/requests=0.
+            scores["distancia_saudade"] += 1
     best = max(scores, key=lambda k: (scores[k], k == _TESTE_A_DEFAULT_THEME))
     if scores[best] <= 0:
         best = _TESTE_A_DEFAULT_THEME
@@ -5414,7 +5523,7 @@ def _quantize(img, palette):
         diff = rgb[:, None, :] - pal[None, :, :]
         lut = _A_np.argmin((diff * diff).sum(axis=2),
                            axis=1).astype(_A_np.uint8)
-        if len(_QUANT_LUT) >= 8:
+        if len(_QUANT_LUT) >= 4:
             _QUANT_LUT.pop(next(iter(_QUANT_LUT)))
         _QUANT_LUT[key] = lut
     a = _A_np.asarray(img).astype(_A_np.int32)
@@ -5535,7 +5644,7 @@ def _cached_frame(fonts_dir, word, scale, invert, theme, palette,
         _img, idx = _frame(fonts_dir, word, scale, invert, theme,
                            palette, weak=weak,
                            star_angle=star_angle, sub_text=sub_text)
-        if len(_FRAME_CACHE) >= 192:
+        if len(_FRAME_CACHE) >= 72:
             _FRAME_CACHE.pop(next(iter(_FRAME_CACHE)))
         _FRAME_CACHE[key] = idx
         hit = idx
@@ -5703,9 +5812,9 @@ def _teste_a_theme_for(track_id, lines, title, artist, genres=None,
         f"claro=#{theme['light'][0]:02X}{theme['light'][1]:02X}{theme['light'][2]:02X} "
         f"acento=#{theme['accent'][0]:02X}{theme['accent'][1]:02X}{theme['accent'][2]:02X} "
         f"scores={theme['scores']}")
-    while len(_TESTE_A_THEME_LOG) > 20:
+    while len(_TESTE_A_THEME_LOG) > 8:
         _TESTE_A_THEME_LOG.pop(next(iter(_TESTE_A_THEME_LOG)))
-    while len(_TESTE_A_THEME_CACHE) > 20:
+    while len(_TESTE_A_THEME_CACHE) > 8:
         _TESTE_A_THEME_CACHE.pop(next(iter(_TESTE_A_THEME_CACHE)))
     _log_event("estilo-tema",
                f"{title} — {artist} [{track_id}] "
@@ -6095,7 +6204,7 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
                              and i < _f[1] - _ANIM_BEHIND_VERSES):
                 entry["bins"][i] = data
                 if _bin_key:
-                    if len(_ESTILO_BIN_CACHE) >= 48:
+                    if len(_ESTILO_BIN_CACHE) >= 24:
                         _ESTILO_BIN_CACHE.pop(
                             next(iter(_ESTILO_BIN_CACHE)))
                     _ESTILO_BIN_CACHE[_bin_key] = data
@@ -6106,7 +6215,7 @@ def _anim_render(track_id: str, i: int) -> bytes | None:
 # fallback). Bonus atual+6..+8 cobre a fila ja enviada a placa, mas so
 # depois da janela de 5. /anim nunca renderiza inline (era o travamento:
 # handler renderizava por segundos e a placa desistia).
-_ANIM_AHEAD_VERSES = 6  # 0.9.107 janela maior: render Render 3,4s/verso
+_ANIM_AHEAD_VERSES = 4  # 0.9.150: atual+4 (menos bins/memoria no Render free)
 _ANIM_AHEAD_EXTRA = 0
 # 0.9.142: 1 worker. No Render free (0,1 CPU) 2 workers de
 # render disputavam a mesma CPU e cada verso demorava ~o dobro
@@ -6312,6 +6421,11 @@ def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
         entry = _ANIM_CACHE.get(track_id)
         plan = entry["plan"] if entry and entry.get("lines") is lines else None
         teste_a = bool(entry and entry.get("teste_a"))
+    # 0.9.150: no estilo uma-palavra o campo anim nao depende do
+    # setup ter terminado; sem isto o quadro podia sair sem anim e
+    # a placa nem pedia o .bin (requests=0).
+    if _teste_a_track():
+        teste_a = True
     if _KIN is None and not teste_a:
         return None
     try:
@@ -6446,13 +6560,17 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
         def _fetch_lyrics_bg(_tid=track_id, _st=_state, _gen=_gen):
             _fetch_t0 = time.time()
             try:
+                _estilo = _teste_a_track()
                 _par = {}
                 def _par_genres():
                     _par["genres"] = _spotify_artist_genres(str(_st.get("artist_id") or ""))
                 def _par_feats():
                     _par["feats"] = _spotify_audio_features(_tid)
-                _threads = [threading.Thread(target=_par_genres, daemon=True),
-                            threading.Thread(target=_par_feats, daemon=True)]
+                # 0.9.150: uma-palavra nao precisa genero/audio-features
+                # (tema sai da letra/titulo; energia/BPM estimados locais).
+                _threads = ([] if _estilo else
+                            [threading.Thread(target=_par_genres, daemon=True),
+                             threading.Thread(target=_par_feats, daemon=True)])
                 for _th in _threads: _th.start()
                 lines = normalize_lyric_lines(fetch_synced_lyrics(
                     str(_st["title"]), str(_st.get("artist") or ""),
@@ -6466,7 +6584,7 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                     [str(t) for _m, t in lines]) if lines else {
                     "code": "und", "name": "desconhecido",
                     "method": "sem-letra", "confidence": 0.0}
-                _needs_tr = bool(lines) and _lang["code"] not in ("pt", "en")
+                _needs_tr = (not _estilo) and bool(lines) and _lang["code"] not in ("pt", "en")
                 if (_SPOTIFY["lyrics_track_id"] != _tid
                         or _SPOTIFY.get("lyrics_generation") != _gen):
                     return  # trocou durante a deteccao: descarta
@@ -6486,27 +6604,33 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                         + ("traducao p/ analise no servidor: pendente"
                            if _needs_tr else
                            "sem traducao (PT/EN): analise do original"))
-                _theme = story_theme_for(
-                    str(_st["title"]), str(_st.get("artist") or ""),
-                    _spotify_artist_genres(str(_st.get("artist_id") or "")),
-                    lines)
-                if (_SPOTIFY["lyrics_track_id"] != _tid
-                        or _SPOTIFY.get("lyrics_generation") != _gen):
-                    return
-                _SPOTIFY["story_theme"] = _theme
-                try:
-                    _pack = kin_style_pack(
-                        _tid, str(_st["title"]),
-                        str(_st.get("artist") or ""),
-                        str(_SPOTIFY.get("story_theme") or ""), lines)
-                    _plan = kin_direct(lines, _pack)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("kin falhou: %s", exc)
-                    _pack, _plan = None, []
-                if (_SPOTIFY["lyrics_track_id"] != _tid
-                        or _SPOTIFY.get("lyrics_generation") != _gen):
-                    return
-                _SPOTIFY["kin_pack"], _SPOTIFY["kin_plan"] = _pack, _plan
+                if _estilo:
+                    # 0.9.150: sem story_theme/kin_style_pack/kin_direct
+                    # no modo uma-palavra (trabalho do visual antigo).
+                    _SPOTIFY["story_theme"] = ""
+                    _SPOTIFY["kin_pack"], _SPOTIFY["kin_plan"] = None, []
+                else:
+                    _theme = story_theme_for(
+                        str(_st["title"]), str(_st.get("artist") or ""),
+                        _spotify_artist_genres(str(_st.get("artist_id") or "")),
+                        lines)
+                    if (_SPOTIFY["lyrics_track_id"] != _tid
+                            or _SPOTIFY.get("lyrics_generation") != _gen):
+                        return
+                    _SPOTIFY["story_theme"] = _theme
+                    try:
+                        _pack = kin_style_pack(
+                            _tid, str(_st["title"]),
+                            str(_st.get("artist") or ""),
+                            str(_SPOTIFY.get("story_theme") or ""), lines)
+                        _plan = kin_direct(lines, _pack)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("kin falhou: %s", exc)
+                        _pack, _plan = None, []
+                    if (_SPOTIFY["lyrics_track_id"] != _tid
+                            or _SPOTIFY.get("lyrics_generation") != _gen):
+                        return
+                    _SPOTIFY["kin_pack"], _SPOTIFY["kin_plan"] = _pack, _plan
                 if (_SPOTIFY["lyrics_track_id"] != _tid
                         or _SPOTIFY.get("lyrics_generation") != _gen):
                     return
@@ -6652,10 +6776,30 @@ def spotify_frame_command(_retry: int = 0) -> dict[str, Any] | None:
                   if idx + 1 < len(lines) else 0)
     if forced_intro:
         next_in_ms = max(0, intro_until - progress)
+    if _teste_a_track() and lines:
+        # 0.9.150: se a letra chegou mas o setup ainda nao rodou,
+        # monta ja (tema pela letra) p/ o quadro sair com anim e o
+        # worker comecar; nao espera outro poll.
+        with _ANIM_LOCK:
+            _entry_ok = bool(_ANIM_CACHE.get(track_id) and
+                             _ANIM_CACHE[track_id].get("lines") == lines)
+        if not _entry_ok:
+            _est = _estimate_energy_bpm(
+                lines, int(state.get("duration_ms") or 0))
+            _anim_setup(track_id, lines, str(state.get("title") or ""),
+                        str(state.get("artist") or ""),
+                        energy=_est.get("energy"), bpm=_est.get("bpm"),
+                        focus_idx=idx,
+                        energy_source=_est.get("source"),
+                        bpm_source=_est.get("source"),
+                        analysis_lines=lines,
+                        language_info=dict(_LYRICS_LANG),
+                        log_unmatched=False)
     _anim_ahead(track_id, idx)
     translation = next_translation = ""  # 0.9.134: sem traducao na tela
-    theme = str(_SPOTIFY.get("story_theme") or "") or story_theme_for(
-        str(state["title"]), str(state.get("artist") or ""), [], lines)
+    theme = "" if _teste_a_track() else (
+        str(_SPOTIFY.get("story_theme") or "") or story_theme_for(
+            str(state["title"]), str(state.get("artist") or ""), [], lines))
     # 0.9.17: fila local anti-pulo. O quadro antigo levava so
     # current/next; se um verso era curto ou o poll atrasava, o
     # quadro seguinte ja trazia o verso DEPOIS dele e o do meio
@@ -6735,8 +6879,24 @@ def spotify_status() -> dict[str, Any]:
     _tf = _track_features_status(
         (_SPOTIFY.get("track_features") or {}).get("genres"),
         _SPOTIFY.get("track_features"))
+    _auth = _spotify_auth_diag()
     return {"configured": bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET),
-            "connected": bool(_SPOTIFY["refresh_token"]),
+            "connected": _auth["connected"],
+            "persistent_connected": _auth["persistent_connected"],
+            "auth": _auth,
+            "estilo_palavra": _teste_a_track(),
+            "cache_diag": {
+                "anim_tracks": len(_ANIM_CACHE),
+                "anim_bins": sum(len(e["bins"]) for e in _ANIM_CACHE.values()),
+                "anim_bin_bytes": sum(len(b) for e in _ANIM_CACHE.values()
+                                      for b in e["bins"].values()),
+                "estilo_bin_cache": len(_ESTILO_BIN_CACHE),
+                "estilo_bin_cache_bytes": sum(
+                    len(b) for b in _ESTILO_BIN_CACHE.values()),
+                "frame_cache": len(_FRAME_CACHE),
+                "quant_lut": len(_QUANT_LUT),
+                "event_log": len(_EVENT_LOG),
+                "telemetry": len(_TELEMETRY)},
             "now_playing": _SPOTIFY["now"],
             "last_error": _SPOTIFY["last_error"],
             "last_oauth_error": _SPOTIFY["last_oauth_error"],
@@ -6761,9 +6921,9 @@ def spotify_status() -> dict[str, Any]:
             "lyrics_fetching": bool(_SPOTIFY.get("lyrics_fetching")),
             "kin_render": _KIN is not None,
             "kin_error": _KIN_ERROR,
-            "anim_profile": next((e["pack"].get("profile")
+            "anim_profile": next(((e.get("pack") or {}).get("profile")
                                   for e in _ANIM_CACHE.values()), None),
-            "anim_palette": next((e["pack"].get("palette")
+            "anim_palette": next(((e.get("pack") or {}).get("palette")
                                   for e in _ANIM_CACHE.values()), None),
             "anim_cached": sum(len(e["bins"]) for e in _ANIM_CACHE.values()),
             "anim_cached_indices": sorted(i for e in _ANIM_CACHE.values() for i in e["bins"]),
@@ -6839,7 +6999,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/play/"):
             self._proxy_play(parsed.path[len("/play/"):].strip("/"))
             return
-        body = json.dumps({"service": APP_NAME, "version": VERSION, "xiaozhi_connected": STATE["connected"],
+        body = json.dumps({"service": APP_NAME, "version": VERSION,
+                           "boot_id": _PROCESS_BOOT_ID,
+                           "uptime_s": max(0, int(time.time() - _PROCESS_STARTED_AT)),
+                           "xiaozhi_connected": STATE["connected"],
                             "last_connect": STATE["last_connect"], "tools_calls": STATE["tools_calls"],
                            "reminders_pending": len(_pending_reminders(_load_reminders())),
                            "last_lyrics": LAST_LYRICS,
@@ -6895,14 +7058,20 @@ class HealthHandler(BaseHTTPRequestHandler):
             # celular. Voz/lembrete vencem; pausado = spotify_stop so
             # para quem ja esta no modo (?spotify=1), senao {}.
             command = spotify_frame_command()
-            if not command and params.get("spotify"):
-                # 0.9.94: sem refresh token (redeploy derrubou) nao
-                # e pausa: placa limpa p/ relogio em vez de congelar
-                # o verso da musica anterior p/ sempre.
-                if not _SPOTIFY.get("refresh_token"):
-                    command = {"action": "spotify_disconnected"}
+            if not command and (params.get("spotify") or params.get("bt")):
+                # 0.9.94/0.9.150: sem autorizacao utilizavel nao e
+                # pausa: placa limpa p/ relogio em vez de seguir fila
+                # antiga atrasada/preta. bt=placa dizendo que exibe
+                # Spotify tambem conta, mesmo sem ?spotify=1.
+                if not _spotify_auth_diag()["connected"]:
+                    command = {"action": "spotify_disconnected",
+                               "server_version": VERSION,
+                               "boot_id": _PROCESS_BOOT_ID,
+                               "reason": _SPOTIFY.get("disconnect_reason")}
                 else:
-                    command = {"action": "spotify_stop"}
+                    command = {"action": "spotify_stop",
+                               "server_version": VERSION,
+                               "boot_id": _PROCESS_BOOT_ID}
         LAST_COMMAND["last_poll_at"] = fmt_dt()
         if command:
             # lyrics_lines e lista no play, mas o quadro Spotify nao
@@ -6945,6 +7114,21 @@ class HealthHandler(BaseHTTPRequestHandler):
             _anim_stats_note(404, None)
             self.send_response(404); self.send_header("Content-Length","0"); self.send_header("Connection","keep-alive"); self.end_headers(); return
         data = _anim_cached(track_id, i)
+        if (not data and _teste_a_track()
+                and track_id == _SPOTIFY.get("lyrics_track_id")
+                and _SPOTIFY.get("lyrics_lines_track_id") == track_id
+                and _SPOTIFY.get("lyrics_lines")):
+            # 0.9.150: pedido da placa tambem acorda o setup.
+            _lines = _SPOTIFY["lyrics_lines"]
+            with _ANIM_LOCK:
+                _ok = bool(_ANIM_CACHE.get(track_id) and
+                           _ANIM_CACHE[track_id].get("lines") == _lines)
+            if not _ok:
+                _anim_setup(track_id, _lines,
+                            str((_SPOTIFY.get("now") or "").split(" — ")[0]),
+                            "", focus_idx=i, analysis_lines=_lines,
+                            log_unmatched=False)
+            data = _anim_cached(track_id, i)
         if not data:
             # 0.9.90: NUNCA renderiza inline nem segura a conexao.
             # Render KIN3 no Render free pode passar do timeout da
@@ -7044,6 +7228,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             "initial-scale=1'><title>Ivazildo /log</title>"
             "<body style='font-family:sans-serif;margin:16px'>"
             f"<h2>Ivazildo {VERSION} — log</h2>"
+            "<h3>Spotify / processo (sem segredo)</h3><pre style='white-space:pre-wrap'>"
+            + html.escape(json.dumps(_spotify_auth_diag(),
+                                     ensure_ascii=False, indent=1))
+            + "</pre>"
             "<h3>TESTE A v129 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
@@ -7086,14 +7274,16 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _spotify_page(self, title: str, text: str, status: int = 200) -> None:
+    def _spotify_page(self, title: str, text: str, status: int = 200,
+                      extra_html: str = "") -> None:
         body = (f"<!doctype html><html lang='pt-BR'><meta charset='utf-8'>"
                 f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                f"<meta name='referrer' content='no-referrer'>"
                 f"<title>{html.escape(title)}</title>"
                 f"<body style='font-family:sans-serif;background:#000;color:#fff;"
                 f"text-align:center;padding:40px 20px'>"
                 f"<h1>{html.escape(title)}</h1><p>{html.escape(text)}</p>"
-                f"</body></html>").encode()
+                f"{extra_html}</body></html>").encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -7198,19 +7388,76 @@ class HealthHandler(BaseHTTPRequestHandler):
                                "Falha inesperada ao falar com o Spotify. "
                                "Abra /spotify/login de novo.", 502)
             return
-        if tok.get("refresh_token"):
-            _spotify_save_refresh(str(tok["refresh_token"]))
-        _SPOTIFY["access_token"] = str(tok.get("access_token") or "")
+        _refresh = str(tok.get("refresh_token") or "")
+        _access = str(tok.get("access_token") or "")
+        _saved_file = None
+        if _refresh:
+            _saved_file = _spotify_save_refresh(_refresh, source="callback")
+        _SPOTIFY["access_token"] = _access
         _SPOTIFY["access_expires"] = time.time() + float(tok.get("expires_in") or 3600)
-        _SPOTIFY["connected"] = True
+        _SPOTIFY["last_auth_at"] = fmt_dt()
+        _SPOTIFY["last_oauth_at"] = fmt_dt()
+        _SPOTIFY["last_auth_refresh_received"] = bool(_refresh)
+        _SPOTIFY["last_auth_access_received"] = bool(_access)
+        _SPOTIFY["last_auth_saved_file"] = _saved_file
+        _SPOTIFY["last_auth_persistent_env"] = bool(
+            _SPOTIFY_REFRESH_ENV and _refresh == _SPOTIFY_REFRESH_ENV)
         _SPOTIFY["last_oauth_error"] = None
         _SPOTIFY["last_error"] = None
         _SPOTIFY["state_cache"] = None
-        log.info("SPOTIFY autorizado pelo Joao (refresh guardado no servidor)")
+        if not _access and not _refresh:
+            _SPOTIFY["last_oauth_error"] = "token_sem_access_e_sem_refresh"
+            _spotify_mark_disconnected("callback_sem_access_e_sem_refresh")
+            self._spotify_page(
+                "Nao deu certo",
+                "O Spotify respondeu sem token utilizavel. Abra "
+                "/spotify/login de novo uma vez.", 502)
+            return
+        _SPOTIFY["connected"] = True
+        _SPOTIFY["disconnect_reason"] = None
+        _SPOTIFY["disconnect_at"] = None
+        log.info("SPOTIFY autorizado (refresh_recebido=%s access_recebido=%s "
+                 "arquivo_salvo=%s boot=%s)", bool(_refresh), bool(_access),
+                 _saved_file, _PROCESS_BOOT_ID)
+        if not _refresh:
+            # Nao e sucesso completo: access expira (~1h) e sem
+            # refresh o servico nao renova sozinho.
+            self._spotify_page(
+                "Quase pronto: autorizacao temporaria",
+                "O Spotify ligou por pouco tempo, mas NAO mandou a "
+                "chave de renovacao (refresh token). Toque agora para "
+                "testar; se cair, abra /spotify/login de novo. Nao "
+                "considere a autorizacao permanente ainda.")
+            return
+        if _SPOTIFY["last_auth_persistent_env"]:
+            self._spotify_page(
+                "Pronto! Spotify ligado",
+                "Autorizacao permanente ja esta no Render. Agora toque "
+                "uma musica no Spotify do celular.")
+            return
+        # Persistencia robusta: copiar UMA vez para o Environment do
+        # Render. O valor so aparece nesta pagina do callback, com
+        # no-store/no-referrer; nunca vai p/ log, raiz, chat ou GitHub.
+        _extra = (
+            "<p><b>Para nao perder no reinicio:</b> copie o codigo "
+            "abaixo e cole no Render em Environment como "
+            "<b>SPOTIFY_REFRESH_TOKEN</b>. Nao mande no chat, nao "
+            "tire print e nao coloque no GitHub.</p>"
+            "<textarea id='rt' readonly rows='4' "
+            "style='width:100%;max-width:560px;font-size:13px'>"
+            + html.escape(_refresh) + "</textarea><br>"
+            "<button onclick=\"navigator.clipboard.writeText("
+            "document.getElementById('rt').value);this.textContent="
+            "'Copiado'\" style='font-size:18px;padding:12px 20px;"
+            "margin:12px'>Copiar codigo</button>"
+            "<p>Depois de salvar no Render, espere subir e toque a "
+            "musica. Se nao quiser fazer isso agora, funciona ate o "
+            "servidor reiniciar.</p>")
         self._spotify_page(
             "Pronto! Spotify ligado",
             "Agora toque uma musica no Spotify do celular: o Ivazildo "
-            "mostra a letra sincronizada na tela sozinho.")
+            "mostra a letra sincronizada na tela sozinho.",
+            extra_html=_extra)
 
     def _lyrics(self, play_id: str) -> None:
         """Linhas sincronizadas [ms, texto]; [] quando nao ha letra."""
