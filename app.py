@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.162"
+VERSION = "0.9.163"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -7145,7 +7145,10 @@ def _telemetry_add(events) -> int:
                             "heap_internal_free", "heap_internal_largest",
                             "heap_psram_free", "spotify_active", "boot_count",
                             "recovery_failures", "recovery_disabled",
-                            "watchdog_boots", "safe_mode",
+                            "watchdog_boots", "safe_mode", "wdt_window_ms",
+                            "wdt_add_err_poll", "wdt_add_err_telemetry",
+                            "wdt_add_err_download", "reset_reason",
+                            "reset_reason_code",
                             "last_poll_ok_age_ms", "display_heartbeat_age_ms",
                             "download_heartbeat_age_ms", "poll_stack_free",
                             "ticker_stack_free", "telemetry_stack_free",
@@ -7184,7 +7187,9 @@ def _telemetry_add(events) -> int:
                             "prev_rtc_download_verse",
                             "prev_rtc_watchdog_boots",
                             "prev_rtc_safe_mode",
-                            "watchdog_boots", "safe_mode",
+                            "watchdog_boots", "safe_mode", "wdt_window_ms",
+                            "wdt_add_err_poll", "wdt_add_err_telemetry",
+                            "wdt_add_err_download",
                             "rtc_survival", "panic_backtrace", "firmware")}
                     _PERF["rtc_previous"]["at"] = ev.get("server_at")
                 # 0.9.159: boot dedupado por boot_id nos dois
@@ -7204,6 +7209,10 @@ def _telemetry_add(events) -> int:
                         "recovery_disabled": ev.get("recovery_disabled"),
                         "watchdog_boots": ev.get("watchdog_boots"),
                         "safe_mode": ev.get("safe_mode"),
+                        "wdt_window_ms": ev.get("wdt_window_ms"),
+                        "wdt_add_err_poll": ev.get("wdt_add_err_poll"),
+                        "wdt_add_err_telemetry": ev.get("wdt_add_err_telemetry"),
+                        "wdt_add_err_download": ev.get("wdt_add_err_download"),
                         "intervalo_desde_boot_anterior_s": (
                             round(_now_b - _prev_b, 1) if _prev_b else None),
                         "at": ev.get("server_at"), "epoch": _now_b,
@@ -7248,7 +7257,10 @@ def _telemetry_add(events) -> int:
                         "dl_stack_free", "boot_count",
                         "reset_reason", "reset_reason_code",
                         "previous_uptime_ms", "recovery_failures",
-                        "recovery_disabled", "current_index",
+                        "recovery_disabled", "watchdog_boots",
+                        "safe_mode", "wdt_window_ms",
+                        "wdt_add_err_poll", "wdt_add_err_telemetry",
+                        "wdt_add_err_download", "current_index",
                         "queue_size", "queue_indices", "active_index",
                         "total_jobs", "track_id")}
                     _hb["at"] = ev.get("server_at")
@@ -7635,7 +7647,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.162] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.163] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -7701,7 +7713,7 @@ def _telemetry_text() -> str:
     ]
     if not events:
         return ("\n".join(resumo) + "\n(sem telemetria ainda: "
-                "grave o firmware TESTE A v141, toque uma musica "
+                "grave o firmware TESTE A v142, toque uma musica "
                 "do comeco e recarregue /log)")
     out_theme = [f"[tema/paleta faixa=[{tid}]] {txt}"
                  for tid, txt in _TESTE_A_THEME_LOG.items()]
@@ -9185,7 +9197,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.162"
+    server_version = "Ivazildo/0.9.163"
     timeout = 15
 
     def _send_all(self, data: bytes) -> int:
@@ -9526,6 +9538,11 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "watchdog_boots": _pint("wb", 0, 1000000),
                     "safe_mode": (bool(_pint("sf", 0, 1))
                                   if params.get("sf") else None),
+                    "wdt_window_ms": _pint("ww", 0, 10000000),
+                    "wdt_add_err_poll": _pint("we0", -100000, 100000),
+                    "wdt_add_err_telemetry": _pint("we1", -100000, 100000),
+                    "wdt_add_err_download": _pint("we2", -100000, 100000),
+                    "reset_reason_code": _pint("rr", 0, 100),
                     "rssi_dbm": _pint("rs", -999, 0),
                     "rssi_available": (_pint("rs", -999, 0) not in (None, -999)),
                     "firmware": ("TESTE A v" + str(_pint("fw", 0, 9999))
@@ -10175,7 +10192,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             + html.escape(json.dumps(_spotify_auth_diag(),
                                      ensure_ascii=False, indent=1))
             + "</pre>"
-            "<h3>TESTE A v141 — telemetria da placa (copie e mande "
+            "<h3>TESTE A v142 — telemetria da placa (copie e mande "
             "este bloco)</h3>"
             "<p>atraso_ms positivo = verso apareceu DEPOIS do "
             "horario cantado; negativo = antes. lead_ms e a "
