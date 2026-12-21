@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.163"
+VERSION = "0.9.164"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -6071,7 +6071,7 @@ def _poll_status_note_locked(data: dict, via: str) -> None:
         del _PERF["freeze_episodes"][:-10]
     _PERF["poll_status_last"] = item
     _PERF["poll_status_ring"].append(item)
-    del _PERF["poll_status_ring"][:-180]
+    del _PERF["poll_status_ring"][:-3600]
     r = _PERF["poll_status_resumo"]
     r["count"] += 1
     r["last_gap_s"] = gap
@@ -6183,6 +6183,139 @@ def _freeze_snapshot_locked(now=None) -> dict:
             "server_boot_id": _PROCESS_BOOT_ID,
             "server_uptime_s": round(now - _PROCESS_STARTED_AT, 1)}
 
+
+
+def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
+    """Critérios aprovados por João, calculados do poll_status_ring.
+
+    5 músicas: lag nunca 2+ versos (logo nunca >1 por >2 s);
+    tela preta (drawn=-2,current>=0) episódio >1 s reprova;
+    Wi-Fi fora 60 s: sem loop (<=1 reboot), 1º poll <=60 s após
+    voltar, drawn>=current <=90 s após voltar;
+    30 min: duração>=1800 s, sem silêncio>10 s fora da janela
+    Wi-Fi intencional, sem reset/boot novo; watchdog, se houver
+    reboot fora desse critério, deve registrar código/janela.
+    Sem wifi_off/on informados, critério Wi-Fi é inconclusivo
+    (None), nunca aprovado por inferência.
+    """
+    with _PERF_LOCK:
+        ring=list(_PERF.get("poll_status_ring") or [])
+    rows=[r for r in ring if isinstance(r.get("epoch"),(int,float))]
+    rows.sort(key=lambda r:r["epoch"])
+    active=[r for r in rows if r.get("spotify_active")
+            and isinstance(r.get("current_index"),int)
+            and r["current_index"]>=0]
+    tracks=sorted({r.get("track_id") for r in active if r.get("track_id")})
+    lags=[]; black_s=0.0; black_max=0.0; black_run=0.0
+    lag_gt1_max=0.0; lag_gt1_run=0.0
+    for i,r in enumerate(active):
+        dt=0.0
+        if i+1<len(active):
+            dt=max(0.0,active[i+1]["epoch"]-r["epoch"])
+        d=r.get("display_drawn_index")
+        if isinstance(d,int) and d>=0:
+            lag=r["current_index"]-d; lags.append(lag)
+            if lag>1:
+                lag_gt1_run+=dt; lag_gt1_max=max(lag_gt1_max,lag_gt1_run)
+            else:
+                lag_gt1_run=0.0
+            black_run=0.0
+        elif d==-2:
+            black_s+=dt; black_run+=dt
+            black_max=max(black_max,black_run)
+            lag_gt1_run=0.0
+        else:
+            black_run=0.0; lag_gt1_run=0.0
+    gaps=[r["gap_s"] for r in rows
+          if isinstance(r.get("gap_s"),(int,float))]
+    # Silêncio fora da janela intencional: gap cuja amostra final
+    # não cai em [wifi_off, wifi_on+90] (recuperação).
+    gaps_fora=[]
+    for r in rows:
+        g=r.get("gap_s")
+        if not isinstance(g,(int,float)):
+            continue
+        if (wifi_off_epoch is not None and wifi_on_epoch is not None
+                and wifi_off_epoch<=r["epoch"]<=wifi_on_epoch+90):
+            continue
+        gaps_fora.append(g)
+    heap=[r["heap_internal_free"] for r in rows
+          if isinstance(r.get("heap_internal_free"),(int,float))]
+    largest=[r["heap_internal_largest"] for r in rows
+             if isinstance(r.get("heap_internal_largest"),(int,float))]
+    boot_counts=sorted({r["boot_count"] for r in rows
+                        if isinstance(r.get("boot_count"),int)})
+    dur=(rows[-1]["epoch"]-rows[0]["epoch"]) if len(rows)>1 else 0
+    # Wi-Fi medido só com horários anotados por João.
+    wifi=None
+    if wifi_off_epoch is not None and wifi_on_epoch is not None:
+        boots_janela=sorted({r["boot_count"] for r in rows
+            if wifi_off_epoch<=r["epoch"]<=wifi_on_epoch+90
+            and isinstance(r.get("boot_count"),int)})
+        antes=[r for r in rows if r["epoch"]<wifi_off_epoch
+               and isinstance(r.get("boot_count"),int)]
+        boot_antes=antes[-1]["boot_count"] if antes else None
+        reboots=max(0,len([b for b in boots_janela
+                           if boot_antes is None or b>boot_antes]))
+        primeiro_poll=next((r for r in rows
+                            if r["epoch"]>=wifi_on_epoch),None)
+        primeira_letra=next((r for r in active
+            if r["epoch"]>=wifi_on_epoch
+            and isinstance(r.get("display_drawn_index"),int)
+            and r["display_drawn_index"]>=r["current_index"]),None)
+        poll_apos=(round(primeiro_poll["epoch"]-wifi_on_epoch,1)
+                   if primeiro_poll else None)
+        letra_apos=(round(primeira_letra["epoch"]-wifi_on_epoch,1)
+                    if primeira_letra else None)
+        wifi={"wifi_off_epoch":wifi_off_epoch,
+          "wifi_on_epoch":wifi_on_epoch,
+          "fora_s":round(wifi_on_epoch-wifi_off_epoch,1),
+          "reboots_na_janela":reboots,
+          "poll_apos_voltar_s":poll_apos,
+          "letra_verso_atual_apos_voltar_s":letra_apos,
+          "aprovado":bool(55<=wifi_on_epoch-wifi_off_epoch<=65
+            and reboots<=1 and poll_apos is not None
+            and poll_apos<=60 and letra_apos is not None
+            and letra_apos<=90)}
+    watchdog_registros=[{
+        "boot_count":r.get("boot_count"),
+        "reset_reason_code":r.get("reset_reason_code"),
+        "watchdog_boots":r.get("watchdog_boots"),
+        "wdt_window_ms":r.get("wdt_window_ms"),
+        "wdt_add_err":[r.get("wdt_add_err_poll"),
+                       r.get("wdt_add_err_telemetry"),
+                       r.get("wdt_add_err_download")]}
+        for r in rows if r.get("reset_reason_code")==6]
+    return {"version":VERSION,"amostras_poll":len(rows),
+      "duracao_s":round(dur,1),"boot_counts":boot_counts,
+      "reboots_na_janela":max(0,len(boot_counts)-1),
+      "musicas_distintas":len(tracks),"track_ids":tracks,
+      "lag_max_versos":max(lags) if lags else None,
+      "lag_gt1_max_s":round(lag_gt1_max,1),
+      "tela_preta_total_s":round(black_s,1),
+      "tela_preta_max_s":round(black_max,1),
+      "poll_gap_max_s":max(gaps) if gaps else None,
+      "poll_gap_max_fora_wifi_s":max(gaps_fora) if gaps_fora else None,
+      "heap_min":min(heap) if heap else None,
+      "heap_largest_min":min(largest) if largest else None,
+      "safe_mode_algum":any(r.get("safe_mode") for r in rows),
+      "wifi":wifi,
+      "watchdog_registros":watchdog_registros[-5:],
+      "criterios":{
+        "cinco_musicas_lag_nunca_2_versos":bool(
+            len(tracks)>=5 and lags and max(lags)<=1
+            and lag_gt1_max<=2.0),
+        "sem_tela_preta_gt1s":bool(active and black_max<=1.0),
+        "wifi_fora_60s_recupera":(wifi["aprovado"]
+            if wifi is not None else None),
+        "trinta_min_sem_silencio_gt10s_sem_reset":bool(
+            dur>=1800 and len(boot_counts)<=1
+            and (not gaps_fora or max(gaps_fora)<=10.0)),
+        "watchdog_registra_se_reiniciar":bool(
+            len(boot_counts)<=1 or watchdog_registros)},
+      "nota":"ring em memoria; reinicio Render zera; "
+             "wifi exige ?wifi_off_epoch=&wifi_on_epoch= "
+             "dos horarios anotados"}
 
 def _diag_snapshot() -> dict:
     with _PERF_LOCK:
@@ -7148,6 +7281,12 @@ def _telemetry_add(events) -> int:
                             "watchdog_boots", "safe_mode", "wdt_window_ms",
                             "wdt_add_err_poll", "wdt_add_err_telemetry",
                             "wdt_add_err_download", "reset_reason",
+                            "feature_deadline", "feature_watchdog_honest",
+                            "feature_safe_no_black", "feature_rtc_phase",
+                            "feature_telemetry_defer",
+                            "wdt_progress_poll_age_ms",
+                            "wdt_progress_telemetry_age_ms",
+                            "wdt_progress_download_age_ms",
                             "reset_reason_code",
                             "last_poll_ok_age_ms", "display_heartbeat_age_ms",
                             "download_heartbeat_age_ms", "poll_stack_free",
@@ -7190,6 +7329,10 @@ def _telemetry_add(events) -> int:
                             "watchdog_boots", "safe_mode", "wdt_window_ms",
                             "wdt_add_err_poll", "wdt_add_err_telemetry",
                             "wdt_add_err_download",
+                            "prev_rtc_phase_valid", "prev_rtc_phase_seq",
+                            "feature_deadline", "feature_watchdog_honest",
+                            "feature_safe_no_black", "feature_rtc_phase",
+                            "feature_telemetry_defer",
                             "rtc_survival", "panic_backtrace", "firmware")}
                     _PERF["rtc_previous"]["at"] = ev.get("server_at")
                 # 0.9.159: boot dedupado por boot_id nos dois
@@ -7213,6 +7356,11 @@ def _telemetry_add(events) -> int:
                         "wdt_add_err_poll": ev.get("wdt_add_err_poll"),
                         "wdt_add_err_telemetry": ev.get("wdt_add_err_telemetry"),
                         "wdt_add_err_download": ev.get("wdt_add_err_download"),
+                        "feature_deadline": ev.get("feature_deadline"),
+                        "feature_watchdog_honest": ev.get("feature_watchdog_honest"),
+                        "feature_safe_no_black": ev.get("feature_safe_no_black"),
+                        "feature_rtc_phase": ev.get("feature_rtc_phase"),
+                        "feature_telemetry_defer": ev.get("feature_telemetry_defer"),
                         "intervalo_desde_boot_anterior_s": (
                             round(_now_b - _prev_b, 1) if _prev_b else None),
                         "at": ev.get("server_at"), "epoch": _now_b,
@@ -7261,6 +7409,9 @@ def _telemetry_add(events) -> int:
                         "safe_mode", "wdt_window_ms",
                         "wdt_add_err_poll", "wdt_add_err_telemetry",
                         "wdt_add_err_download", "current_index",
+                        "feature_deadline", "feature_watchdog_honest",
+                        "feature_safe_no_black", "feature_rtc_phase",
+                        "feature_telemetry_defer",
                         "queue_size", "queue_indices", "active_index",
                         "total_jobs", "track_id")}
                     _hb["at"] = ev.get("server_at")
@@ -7647,7 +7798,7 @@ def _telemetry_text() -> str:
     _poll_age = (round(time.time() - _BOARD_LAST_POLL_AT, 1)
                  if _BOARD_LAST_POLL_AT else None)
     resumo = [
-        f"[resumo 0.9.163] boot_id={_PROCESS_BOOT_ID} "
+        f"[resumo 0.9.164] boot_id={_PROCESS_BOOT_ID} "
         f"uptime_s={int(time.time() - _PROCESS_STARTED_AT)} "
         f"primeiro_render_ms={_perf['first_render_ms']} "
         f"(uptime {_perf['first_render_uptime_s']}s; sem metrica "
@@ -8628,10 +8779,20 @@ def _intro_pack_snapshot(track_id, lines=None, build=False):
 def _intro_pack_field(track_id, lines):
     """Campo aditivo do quadro Spotify; placa antiga ignora."""
     st = _intro_pack_snapshot(track_id, lines=lines)
+    # v143 prazo: fim util do pacote = inicio do verso 3
+    # (ou fim estimado do verso 2).
+    if len(lines) > 3:
+        pack_end = int(lines[3][0])
+    elif len(lines) > 2:
+        pack_end = int(lines[2][0]) + 3000
+    elif lines:
+        pack_end = int(lines[0][0])
+    else:
+        pack_end = 0
     return {"url": "/anim/" + urllib.parse.quote(track_id, safe="")
             + "/intro-pack.bin",
             "ready": st["ready"], "indices": st["indices"],
-            "bytes": st["bytes"]}
+            "bytes": st["bytes"], "end_ms": pack_end}
 
 
 def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
@@ -8663,6 +8824,11 @@ def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
             return {"url": f"/anim/{urllib.parse.quote(track_id, safe='')}/{i}.bin",
                     "index": i, "ready": ready,
                     "start_ms": 0 if i == -1 else int(lines[i][0]),
+                    "end_ms": (int(lines[0][0]) if i == -1 and lines
+                               else int(lines[i + 1][0])
+                               if 0 <= i + 1 < len(lines)
+                               else int(lines[i][0]) + 3000
+                               if 0 <= i < len(lines) else 0),
                     "frames": _teste_a_frame_count(
                         [(int(m), str(t)) for m, t in lines], i),
                     "fps": 10}
@@ -8681,6 +8847,11 @@ def _anim_field(track_id: str, lines: list, i: int) -> dict[str, Any] | None:
     return {"url": f"/anim/{urllib.parse.quote(track_id, safe='')}/{i}.bin",
             "index": i, "ready": ready,
             "start_ms": 0 if i == -1 else int(lines[i][0]),
+            "end_ms": (int(lines[0][0]) if i == -1 and lines
+                       else int(lines[i + 1][0])
+                       if 0 <= i + 1 < len(lines)
+                       else int(lines[i][0]) + 3000
+                       if 0 <= i < len(lines) else 0),
             "frames": int(frames),
             "fps": _KIN.fps_for_index(lines, i, plan or [])}
 
@@ -9197,7 +9368,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     # dizendo keep-alive; cada /anim pagava conexao nova na
     # borda e pressionava heap/TLS da placa.
     protocol_version = "HTTP/1.1"
-    server_version = "Ivazildo/0.9.163"
+    server_version = "Ivazildo/0.9.164"
     timeout = 15
 
     def _send_all(self, data: bytes) -> int:
@@ -9382,6 +9553,18 @@ class HealthHandler(BaseHTTPRequestHandler):
                 _HTTP_STATS["log_hits"] += 1
             self._log_page()
             return
+        if parsed.path == "/criterios":
+            _q=urllib.parse.parse_qs(parsed.query)
+            def _epoch(k):
+                try: return float(_q[k][0])
+                except (KeyError,IndexError,ValueError): return None
+            body=json.dumps(_criterios_v143(
+                _epoch("wifi_off_epoch"),_epoch("wifi_on_epoch")),
+                ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json; charset=utf-8")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers(); self._send_all(body); return
         if parsed.path == "/diag":
             self._diag_cmd(parsed)
             return
@@ -9539,6 +9722,14 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "safe_mode": (bool(_pint("sf", 0, 1))
                                   if params.get("sf") else None),
                     "wdt_window_ms": _pint("ww", 0, 10000000),
+                    "feature_deadline": bool(_pint("fd", 0, 1)),
+                    "feature_watchdog_honest": bool(_pint("fh", 0, 1)),
+                    "feature_safe_no_black": bool(_pint("fs", 0, 1)),
+                    "feature_rtc_phase": bool(_pint("fr", 0, 1)),
+                    "feature_telemetry_defer": bool(_pint("ft", 0, 1)),
+                    "wdt_progress_poll_age_ms": _pint("wp0", -1, 10000000),
+                    "wdt_progress_telemetry_age_ms": _pint("wp1", -1, 10000000),
+                    "wdt_progress_download_age_ms": _pint("wp2", -1, 10000000),
                     "wdt_add_err_poll": _pint("we0", -100000, 100000),
                     "wdt_add_err_telemetry": _pint("we1", -100000, 100000),
                     "wdt_add_err_download": _pint("we2", -100000, 100000),
