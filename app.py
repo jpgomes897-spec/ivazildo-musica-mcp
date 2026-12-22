@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.164"
+VERSION = "0.9.165"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -6103,6 +6103,8 @@ def _poll_status_note_locked(data: dict, via: str) -> None:
         "display_heartbeat_age_ms": item.get("display_heartbeat_age_ms"),
         "download_heartbeat_age_ms": item.get("download_heartbeat_age_ms"),
         "poll_stack_free": item.get("poll_stack_free"),
+        "feature_poll_stack_12k": item.get("feature_poll_stack_12k"),
+        "poll_stack_bytes": item.get("poll_stack_bytes"),
         "ticker_stack_free": item.get("ticker_stack_free"),
         "telemetry_stack_free": item.get("telemetry_stack_free"),
         "main_stack_free": item.get("main_stack_free"),
@@ -6277,6 +6279,71 @@ def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
             and reboots<=1 and poll_apos is not None
             and poll_apos<=60 and letra_apos is not None
             and letra_apos<=90)}
+    # v144: heap minimo/maior bloco por boot e por musica,
+    # poll_stack_free minimo; criterio da hipotese explicito.
+    def _heap_group(sel):
+        h=[r["heap_internal_free"] for r in sel
+           if isinstance(r.get("heap_internal_free"),(int,float))]
+        l=[r["heap_internal_largest"] for r in sel
+           if isinstance(r.get("heap_internal_largest"),(int,float))]
+        pf=[r["poll_stack_free"] for r in sel
+            if isinstance(r.get("poll_stack_free"),(int,float))
+            and r["poll_stack_free"]>=0]
+        return {"amostras":len(sel),
+          "heap_primeiro":sel[0].get("heap_internal_free") if sel else None,
+          "heap_largest_primeiro":sel[0].get("heap_internal_largest") if sel else None,
+          "heap_min":min(h) if h else None,
+          "heap_largest_min":min(l) if l else None,
+          "poll_stack_free_min":min(pf) if pf else None,
+          "primeiro_epoch":sel[0]["epoch"] if sel else None,
+          "ultimo_epoch":sel[-1]["epoch"] if sel else None}
+    heap_por_boot={}
+    for b in boot_counts:
+        heap_por_boot[str(b)]=_heap_group(
+            [r for r in rows if r.get("boot_count")==b])
+    heap_por_musica={}
+    for t in tracks:
+        heap_por_musica[t]=_heap_group(
+            [r for r in active if r.get("track_id")==t])
+    poll_free=[r["poll_stack_free"] for r in rows
+        if isinstance(r.get("poll_stack_free"),(int,float))
+        and r["poll_stack_free"]>=0]
+    poll_stack_free_min=min(poll_free) if poll_free else None
+    tres_ids={"3gvap4AX0FeWEeq9VZ4U35","0OWbxnNJdKLnFpU8Z6WakW",
+              "10TYNLQxkpB38yJXsnthSq"}
+    tres_presentes=tres_ids.issubset(set(tracks))
+    # Auditoria v144: hipotese usa SOMENTE amostras ativas das
+    # 3 musicas exatas; boot/idle/outra faixa nao contamina.
+    tres=[r for r in active if r.get("track_id") in tres_ids]
+    tres_heap=[r["heap_internal_free"] for r in tres
+        if isinstance(r.get("heap_internal_free"),(int,float))]
+    tres_largest=[r["heap_internal_largest"] for r in tres
+        if isinstance(r.get("heap_internal_largest"),(int,float))]
+    tres_lags=[r["current_index"]-r["display_drawn_index"]
+        for r in tres if isinstance(r.get("display_drawn_index"),int)
+        and r["display_drawn_index"]>=0]
+    tres_gaps=[r["gap_s"] for r in tres
+        if isinstance(r.get("gap_s"),(int,float))]
+    tres_free=[r["poll_stack_free"] for r in tres
+        if isinstance(r.get("poll_stack_free"),(int,float))
+        and r["poll_stack_free"]>=0]
+    tres_black_max=0.0; _run=0.0
+    for i,r in enumerate(tres):
+        dt=(max(0.0,tres[i+1]["epoch"]-r["epoch"])
+            if i+1<len(tres) and tres[i+1].get("track_id")==r.get("track_id")
+            else 0.0)
+        if r.get("display_drawn_index")==-2:
+            _run+=dt; tres_black_max=max(tres_black_max,_run)
+        else:
+            _run=0.0
+    hipotese=None
+    if tres_presentes:
+        hipotese=bool(tres_heap and min(tres_heap)>=24576
+            and tres_largest and min(tres_largest)>=12288
+            and tres_lags and max(tres_lags)<=1
+            and tres_black_max<=1.0
+            and tres_gaps and max(tres_gaps)<=10.0
+            and tres_free and min(tres_free)>=2048)
     watchdog_registros=[{
         "boot_count":r.get("boot_count"),
         "reset_reason_code":r.get("reset_reason_code"),
@@ -6298,6 +6365,16 @@ def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
       "poll_gap_max_fora_wifi_s":max(gaps_fora) if gaps_fora else None,
       "heap_min":min(heap) if heap else None,
       "heap_largest_min":min(largest) if largest else None,
+      "heap_por_boot":heap_por_boot,
+      "heap_por_musica":heap_por_musica,
+      "feature_poll_stack_12k":any(
+          r.get("feature_poll_stack_12k") for r in rows),
+      "poll_stack_bytes":next((r.get("poll_stack_bytes")
+          for r in reversed(rows)
+          if r.get("poll_stack_bytes")),None),
+      "poll_stack_free_min":poll_stack_free_min,
+      "poll_stack_margem_segura":(poll_stack_free_min>=2048
+          if poll_stack_free_min is not None else None),
       "safe_mode_algum":any(r.get("safe_mode") for r in rows),
       "wifi":wifi,
       "watchdog_registros":watchdog_registros[-5:],
@@ -6312,7 +6389,8 @@ def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
             dur>=1800 and len(boot_counts)<=1
             and (not gaps_fora or max(gaps_fora)<=10.0)),
         "watchdog_registra_se_reiniciar":bool(
-            len(boot_counts)<=1 or watchdog_registros)},
+            len(boot_counts)<=1 or watchdog_registros),
+        "v144_hipotese_poll_stack_12k_3_musicas":hipotese},
       "nota":"ring em memoria; reinicio Render zera; "
              "wifi exige ?wifi_off_epoch=&wifi_on_epoch= "
              "dos horarios anotados"}
@@ -7283,7 +7361,8 @@ def _telemetry_add(events) -> int:
                             "wdt_add_err_download", "reset_reason",
                             "feature_deadline", "feature_watchdog_honest",
                             "feature_safe_no_black", "feature_rtc_phase",
-                            "feature_telemetry_defer",
+                            "feature_telemetry_defer", "feature_poll_stack_12k",
+                            "poll_stack_bytes",
                             "wdt_progress_poll_age_ms",
                             "wdt_progress_telemetry_age_ms",
                             "wdt_progress_download_age_ms",
@@ -7332,7 +7411,9 @@ def _telemetry_add(events) -> int:
                             "prev_rtc_phase_valid", "prev_rtc_phase_seq",
                             "feature_deadline", "feature_watchdog_honest",
                             "feature_safe_no_black", "feature_rtc_phase",
-                            "feature_telemetry_defer",
+                            "feature_telemetry_defer", "feature_poll_stack_12k",
+                            "poll_stack_bytes", "poll_stack_free",
+                            "heap_internal_free", "heap_internal_largest",
                             "rtc_survival", "panic_backtrace", "firmware")}
                     _PERF["rtc_previous"]["at"] = ev.get("server_at")
                 # 0.9.159: boot dedupado por boot_id nos dois
@@ -7361,6 +7442,8 @@ def _telemetry_add(events) -> int:
                         "feature_safe_no_black": ev.get("feature_safe_no_black"),
                         "feature_rtc_phase": ev.get("feature_rtc_phase"),
                         "feature_telemetry_defer": ev.get("feature_telemetry_defer"),
+                        "feature_poll_stack_12k": ev.get("feature_poll_stack_12k"),
+                        "poll_stack_bytes": ev.get("poll_stack_bytes"),
                         "intervalo_desde_boot_anterior_s": (
                             round(_now_b - _prev_b, 1) if _prev_b else None),
                         "at": ev.get("server_at"), "epoch": _now_b,
@@ -7411,7 +7494,8 @@ def _telemetry_add(events) -> int:
                         "wdt_add_err_download", "current_index",
                         "feature_deadline", "feature_watchdog_honest",
                         "feature_safe_no_black", "feature_rtc_phase",
-                        "feature_telemetry_defer",
+                        "feature_telemetry_defer", "feature_poll_stack_12k",
+                        "poll_stack_bytes",
                         "queue_size", "queue_indices", "active_index",
                         "total_jobs", "track_id")}
                     _hb["at"] = ev.get("server_at")
@@ -7438,6 +7522,8 @@ def _telemetry_add(events) -> int:
                             "display_heartbeat_age_ms": _hb.get("display_heartbeat_age_ms"),
                             "download_heartbeat_age_ms": _hb.get("download_heartbeat_age_ms"),
                             "poll_stack_free": _hb.get("poll_stack_free"),
+                            "feature_poll_stack_12k": _hb.get("feature_poll_stack_12k"),
+                            "poll_stack_bytes": _hb.get("poll_stack_bytes"),
                             "ticker_stack_free": _hb.get("ticker_stack_free"),
                             "telemetry_stack_free": _hb.get("telemetry_stack_free"),
                             "main_stack_free": _hb.get("main_stack_free"),
@@ -9727,6 +9813,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "feature_safe_no_black": bool(_pint("fs", 0, 1)),
                     "feature_rtc_phase": bool(_pint("fr", 0, 1)),
                     "feature_telemetry_defer": bool(_pint("ft", 0, 1)),
+                    "feature_poll_stack_12k": bool(_pint("fp", 0, 1)),
+                    "poll_stack_bytes": _pint("pb", 0, 1048576),
                     "wdt_progress_poll_age_ms": _pint("wp0", -1, 10000000),
                     "wdt_progress_telemetry_age_ms": _pint("wp1", -1, 10000000),
                     "wdt_progress_download_age_ms": _pint("wp2", -1, 10000000),
