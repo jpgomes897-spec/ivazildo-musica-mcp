@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.165"
+VERSION = "0.9.166"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -5253,7 +5253,7 @@ _PERF: dict[str, Any] = {
     # sem_quadro com detalhe, retry excedido, resumo de download
     # (prova de reuso de conexao e de 0 bytes por faixa).
     "anim_attempts": [], "falhas_correlacionadas": [],
-    "rtc_previous": None,
+    "rtc_previous": None, "diag_rtc_previous": None,
     "anim_send_counts": {},
     "display_stuck_current": None, "display_stuck_episodes": [],
     "display_stuck_events": [],
@@ -6202,6 +6202,7 @@ def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
     """
     with _PERF_LOCK:
         ring=list(_PERF.get("poll_status_ring") or [])
+        diag_prev=copy.deepcopy(_PERF.get("diag_rtc_previous"))
     rows=[r for r in ring if isinstance(r.get("epoch"),(int,float))]
     rows.sort(key=lambda r:r["epoch"])
     active=[r for r in rows if r.get("spotify_active")
@@ -6376,6 +6377,8 @@ def _criterios_v143(wifi_off_epoch=None,wifi_on_epoch=None):
       "poll_stack_margem_segura":(poll_stack_free_min>=2048
           if poll_stack_free_min is not None else None),
       "safe_mode_algum":any(r.get("safe_mode") for r in rows),
+      "feature_diag_rtc":any(r.get("feature_diag_rtc") for r in rows),
+      "diag_rtc_previous":diag_prev,
       "wifi":wifi,
       "watchdog_registros":watchdog_registros[-5:],
       "criterios":{
@@ -7868,7 +7871,8 @@ def _telemetry_text() -> str:
             "fallback_antigo", "fallback_legado",
             "pedidos_indice_invalido", "boot_events",
             "download_status", "download_events",
-            "board_heartbeat", "poll_timeouts", "rtc_previous")}
+            "board_heartbeat", "poll_timeouts", "rtc_previous",
+             "diag_rtc_previous")}
         _trocas = list(_PERF["track_changes"])
         _voltou = list(_PERF["animacao_voltou"])
         _gaps = list(_PERF["poll_gaps"])
@@ -7939,6 +7943,7 @@ def _telemetry_text() -> str:
         f"[desenho_parado] corrente={_perf.get('display_stuck_current')} | "
         f"episodios={list(_perf.get('display_stuck_episodes') or [])[-10:]}",
         f"[rtc_previous] {_perf.get('rtc_previous')}",
+        f"[diag_rtc_previous] {_perf.get('diag_rtc_previous')}",
         f"[fases_pedido_status] nova={_phase_send_status_resumo(events, False)} "
         f"reaproveitada={_phase_send_status_resumo(events, True)}",
         f"[download_resumo] {_perf.get('download_resumo')} | "
@@ -9814,6 +9819,8 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "feature_rtc_phase": bool(_pint("fr", 0, 1)),
                     "feature_telemetry_defer": bool(_pint("ft", 0, 1)),
                     "feature_poll_stack_12k": bool(_pint("fp", 0, 1)),
+                    "feature_diag_rtc": bool(_pint("fg", 0, 1)),
+                    "diag_prev_seq": _pint("dgseq", -1, 4294967295),
                     "poll_stack_bytes": _pint("pb", 0, 1048576),
                     "wdt_progress_poll_age_ms": _pint("wp0", -1, 10000000),
                     "wdt_progress_telemetry_age_ms": _pint("wp1", -1, 10000000),
@@ -9827,6 +9834,37 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "firmware": ("TESTE A v" + str(_pint("fw", 0, 9999))
                                  if _pint("fw", 0, 9999) else None)},
                     "poll")
+        _diag_ack = None
+        if params.get("dgseq"):
+            def _dg(key, lo=-10000000, hi=10000000):
+                try:
+                    return max(lo, min(hi, int(params[key][0])))
+                except (KeyError, IndexError, ValueError):
+                    return None
+            _seq = _dg("dgseq", 0, 4294967295)
+            if _seq:
+                with _PERF_LOCK:
+                    _PERF["diag_rtc_previous"] = {
+                        "feature_diag_rtc": True, "seq": _seq,
+                        "uptime_ms": _dg("dgup"),
+                        "active_task": _dg("dgat", -1, 99),
+                        "feed_poll_ms": _dg("dgf0"),
+                        "feed_telemetry_ms": _dg("dgf1"),
+                        "feed_download_ms": _dg("dgf2"),
+                        "progress_poll_ms": _dg("dgp0"),
+                        "progress_telemetry_ms": _dg("dgp1"),
+                        "progress_download_ms": _dg("dgp2"),
+                        "phase_poll": _dg("dgh0", -1, 99),
+                        "phase_telemetry": _dg("dgh1", -1, 99),
+                        "phase_download": _dg("dgh2", -1, 99),
+                        "download_verse": _dg("dgv", -999, 9999),
+                        "current_index": _dg("dgci", -999, 9999),
+                        "display_drawn_index": _dg("dgdi", -999, 9999),
+                        "heap_internal_free": _dg("dgih", -1, 16777216),
+                        "heap_internal_largest": _dg("dgil", -1, 16777216),
+                        "boot_count": _dg("bc", 0, 1000000),
+                        "at": fmt_dt()}
+                _diag_ack = _seq
         if "bt" in params:  # telemetria da placa (v125)
             def _int(key):
                 try:
@@ -9894,6 +9932,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             log.info("COMANDO ENTREGUE A PLACA acao=%s id=%s titulo=%s",
                      command.get("action"), command.get("id", "-"),
                      command.get("title", "-"))
+        if _diag_ack:
+            command = dict(command or {})
+            command["diag_ack"] = _diag_ack
+            command["feature_diag_rtc"] = True
         body = json.dumps(command or {}, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
