@@ -57,7 +57,7 @@ except ImportError:  # permite testes/import sem a dependência instalada
     websockets = None  # type: ignore
 
 APP_NAME = "IvazildoMusicaMCP"
-VERSION = "0.9.166"
+VERSION = "0.9.167"
 # URL pública deste serviço; a placa baixa o áudio daqui (proxy), então o
 # modelo só precisa copiar uma URL curta para a tool self.music.play_url.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://ivazildo-musica-mcp.onrender.com").rstrip("/")
@@ -9836,13 +9836,14 @@ class HealthHandler(BaseHTTPRequestHandler):
                     "poll")
         _diag_ack = None
         if params.get("dgseq"):
-            def _dg(key, lo=-10000000, hi=10000000):
+            def _dg(key, lo=-10000000, hi=2147483647):
                 try:
                     return max(lo, min(hi, int(params[key][0])))
                 except (KeyError, IndexError, ValueError):
                     return None
             _seq = _dg("dgseq", 0, 4294967295)
-            if _seq:
+            _required = ("dgup","dgat","dgf0","dgf1","dgf2","dgp0","dgp1","dgp2","dgh0","dgh1","dgh2","dgv","dgci","dgdi","dgih","dgil","fg2","dgps","dgts","dgds","dgl0","dgl1","dgl2","dgqs","dgai","dgrs","dgpseq","dgpst","dgpen","dgpstage","dgpres","dgphttp","dgperr","dgptls","dgpreuse","dgpfail","dgtseq","dgtst","dgten","dgtstage","dgtres","dgthttp","dgterr","dgttls","dgtreuse","dgtfail","dgdl0","dgdl1","dgdl2","dgsub0","dgsub1","dgsub2","dgae0","dgae1","dgae2","dgwr0","dgwr1","dgwr2","dgpsub","dgpsubs","dgtsub","dgtsubs")
+            if _seq and _dg("fg2",0,1)==1 and all(_dg(k) is not None for k in _required):
                 with _PERF_LOCK:
                     _PERF["diag_rtc_previous"] = {
                         "feature_diag_rtc": True, "seq": _seq,
@@ -9862,6 +9863,16 @@ class HealthHandler(BaseHTTPRequestHandler):
                         "display_drawn_index": _dg("dgdi", -999, 9999),
                         "heap_internal_free": _dg("dgih", -1, 16777216),
                         "heap_internal_largest": _dg("dgil", -1, 16777216),
+                        "feature_diag_rtc2": bool(_dg("fg2",0,1)),
+                        "phase_poll_since_ms": _dg("dgps"),"phase_telemetry_since_ms": _dg("dgts"),"phase_download_since_ms": _dg("dgds"),
+                        "loop_poll_ms": _dg("dgl0"),"loop_telemetry_ms": _dg("dgl1"),"loop_download_ms": _dg("dgl2"),
+                        "queue_size": _dg("dgqs",-1,99),"active_index": _dg("dgai",-999,9999),"wifi_rssi_dbm": _dg("dgrs",-999,0),
+                        "poll_attempt":{"seq":_dg("dgpseq"),"start_ms":_dg("dgpst"),"end_ms":_dg("dgpen"),"stage":_dg("dgpstage",-1,99),"result":_dg("dgpres",-1,99),"http":_dg("dgphttp",-1,999),"errno":_dg("dgperr"),"tls_code":_dg("dgptls"),"reused":_dg("dgpreuse",-1,1),"fail_streak":_dg("dgpfail")},
+                        "telemetry_attempt":{"seq":_dg("dgtseq"),"start_ms":_dg("dgtst"),"end_ms":_dg("dgten"),"stage":_dg("dgtstage",-1,99),"result":_dg("dgtres",-1,99),"http":_dg("dgthttp",-1,999),"errno":_dg("dgterr"),"tls_code":_dg("dgttls"),"reused":_dg("dgtreuse",-1,1),"fail_streak":_dg("dgtfail")},
+                        "wdt_deadline_ms":[_dg("dgdl0"),_dg("dgdl1"),_dg("dgdl2")],"wdt_subscribe_ms":[_dg("dgsub0"),_dg("dgsub1"),_dg("dgsub2")],
+                        "wdt_add_err":[_dg("dgae0"),_dg("dgae1"),_dg("dgae2")],"wdt_last_reset_ms":[_dg("dgwr0"),_dg("dgwr1"),_dg("dgwr2")],
+                        "poll_open_substage":_dg("dgpsub",-1,99),"poll_open_substage_since_ms":_dg("dgpsubs"),
+                        "telemetry_open_substage":_dg("dgtsub",-1,99),"telemetry_open_substage_since_ms":_dg("dgtsubs"),
                         "boot_count": _dg("bc", 0, 1000000),
                         "at": fmt_dt()}
                 _diag_ack = _seq
